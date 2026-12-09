@@ -22,7 +22,9 @@ mod metadata;
 pub mod overlay;
 mod read_set;
 pub mod slot_observations;
+mod slot_map;
 pub mod snapshot;
+use slot_map::{SlotMap, SlotUpdate};
 pub(crate) mod versioned;
 
 pub use binary_state::{load_binary_state, save_binary_state};
@@ -271,15 +273,6 @@ fn trace_rpc_method_and_params(block: BlockId) -> (&'static str, serde_json::Val
             serde_json::json!([block_number_or_tag_param(number), tracer]),
         ),
     }
-}
-
-/// True when `layer1` holds exactly the slots of `shared` with the same values.
-fn slots_equal<'a>(
-    shared: &HashMap<U256, U256>,
-    layer1_len: usize,
-    mut layer1: impl Iterator<Item = (&'a U256, &'a U256)>,
-) -> bool {
-    layer1_len == shared.len() && layer1.all(|(slot, value)| shared.get(slot) == Some(value))
 }
 
 fn block_number_or_tag_param(number: BlockNumberOrTag) -> serde_json::Value {
@@ -533,16 +526,73 @@ where
 fn write_slot_into<S1, S2>(
     overlay: &mut std::collections::HashMap<Address, crate::revm::database::DbAccount, S1>,
     storage: &mut std::collections::HashMap<Address, crate::foundry_fork_db::cache::StorageInfo, S2>,
+    layer1_dirty: &mut HashMap<Address, Option<HashSet<U256>>>,
     address: Address,
     slot: U256,
     value: U256,
-) where
+) -> bool
+where
     S1: std::hash::BuildHasher,
     S2: std::hash::BuildHasher + Default,
 {
-    storage.entry(address).or_default().insert(slot, value);
+    let new_in_layer2 = storage
+        .entry(address)
+        .or_default()
+        .insert(slot, value)
+        .is_none();
     if let Some(db_account) = overlay.get_mut(&address) {
         db_account.storage.insert(slot, value);
+        note_layer1_slot(layer1_dirty, address, slot);
+    }
+    new_in_layer2
+}
+
+/// What a snapshot knows about one account's layer-1 storage writes.
+enum SlotHint<'a> {
+    /// Unknown writes: compare against the previous map.
+    Compare,
+    /// No write since the previous snapshot.
+    Untouched,
+    /// Exactly these slots were written.
+    Slots(&'a HashSet<U256>),
+}
+
+/// The slot map for one account: derived from `previous` using what `hint` says
+/// changed, so unchanged parts keep sharing their allocations.
+fn fold_slots<'a, I>(
+    previous: Option<&SlotMap>,
+    hint: SlotHint<'_>,
+    current: impl Fn(&U256) -> Option<U256>,
+    len: usize,
+    entries: I,
+) -> SlotMap
+where
+    I: Iterator<Item = (&'a U256, &'a U256)> + Clone,
+{
+    match (previous, hint) {
+        (Some(prev), SlotHint::Untouched) => prev.clone(),
+        (Some(prev), SlotHint::Slots(slots)) => {
+            let updates: Vec<SlotUpdate> =
+                slots.iter().map(|slot| (*slot, current(slot))).collect();
+            prev.patched(&updates)
+                .unwrap_or_else(|| SlotMap::refreshed(Some(prev), len, entries))
+        }
+        (prev, _) => SlotMap::refreshed(prev, len, entries),
+    }
+}
+
+fn snapshot_verify_enabled() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("EVM_SNAPSHOT_VERIFY").is_some()
+}
+
+/// Record that `slot` of `address` was written in layer 1.
+fn note_layer1_slot(
+    dirty: &mut HashMap<Address, Option<HashSet<U256>>>,
+    address: Address,
+    slot: U256,
+) {
+    if let Some(slots) = dirty.entry(address).or_insert_with(|| Some(HashSet::new())) {
+        slots.insert(slot);
     }
 }
 
@@ -1584,9 +1634,18 @@ pub struct EvmCache {
     /// rebuild. Populated by the base-invalidation sites (write-through, batch
     /// injects, layer-2 seeding, purges). Not serialized.
     base_dirty: HashSet<Address>,
-    /// Layer-1 slot maps of the last [`snapshot`](Self::snapshot), reused by
-    /// `Arc` for every account whose layer-1 storage is unchanged. Not serialized.
-    prev_overlay: HashMap<Address, Arc<HashMap<U256, U256>>>,
+    /// Layer-1 slot maps of the last [`snapshot`](Self::snapshot); an account's
+    /// unchanged slots (or whole map) are reused from here. Not serialized.
+    layer1_prev: HashMap<Address, SlotMap>,
+    /// Layer-1 storage writes since the last snapshot: the written slots, or
+    /// `None` when the whole account must be re-compared. Not serialized.
+    layer1_dirty: HashMap<Address, Option<HashSet<U256>>>,
+    /// Set by every layer-1 write path that cannot name its slots (EVM commits,
+    /// `db_mut`, `restore`); the next snapshot re-compares all of layer 1.
+    layer1_full_rebuild: bool,
+    /// Layer-2 slots written through a controlled path since the last base build,
+    /// for addresses not in `base_dirty`. Not serialized.
+    base_dirty_slots: HashMap<Address, HashSet<U256>>,
     /// When set, the next [`refresh_base`](Self::refresh_base) rebuilds the base
     /// from scratch. Set by [`set_block`](Self::set_block) /
     /// [`repin_to_block`](Self::repin_to_block), which replace layer 2 wholesale.
@@ -2208,7 +2267,10 @@ impl EvmCache {
             spec_id,
             base: None,
             base_dirty: HashSet::new(),
-            prev_overlay: HashMap::new(),
+            layer1_prev: HashMap::new(),
+            layer1_dirty: HashMap::new(),
+            layer1_full_rebuild: true,
+            base_dirty_slots: HashMap::new(),
             base_full_rebuild: false,
             base_storage_lens: HashMap::new(),
             shared_memory_capacity,
@@ -2301,7 +2363,10 @@ impl EvmCache {
             spec_id,
             base: None,
             base_dirty: HashSet::new(),
-            prev_overlay: HashMap::new(),
+            layer1_prev: HashMap::new(),
+            layer1_dirty: HashMap::new(),
+            layer1_full_rebuild: true,
+            base_dirty_slots: HashMap::new(),
             base_full_rebuild: false,
             base_storage_lens: HashMap::new(),
             shared_memory_capacity: DEFAULT_SHARED_MEMORY_CAPACITY,
@@ -2453,6 +2518,7 @@ impl EvmCache {
     pub fn db_mut(&mut self) -> &mut ForkCacheDB {
         // Mutable access may change checkpointed overlay state. Bump on access
         // because changes through the returned reference cannot be observed.
+        self.layer1_full_rebuild = true;
         self.bump_snapshot_generation();
         &mut self.db
     }
@@ -2848,7 +2914,7 @@ impl EvmCache {
         // lock-free). Base invalidation is deferred until after the guard is
         // dropped (it needs `&mut self`): collect the layer-2 addresses written
         // here and mark them dirty below.
-        let mut dirtied: Vec<Address> = Vec::new();
+        let mut dirtied: Vec<(Address, U256, bool)> = Vec::new();
         let overlay = &mut self.db.cache.accounts;
         let mut storage = self.blockchain_db.storage().write();
 
@@ -2888,10 +2954,17 @@ impl EvmCache {
                 _ => unreachable!("apply_slot_run only processes Slot/SlotDelta"),
             };
 
-            write_slot_into(overlay, &mut storage, address, slot, new);
-            // Layer 2 was written for this address → it must be re-folded into the
-            // memoized base. Mirrors `write_slot_through`'s `mark_base_dirty`.
-            dirtied.push(address);
+            let new_in_layer2 = write_slot_into(
+                overlay,
+                &mut storage,
+                &mut self.layer1_dirty,
+                address,
+                slot,
+                new,
+            );
+            // Layer 2 was written for this slot → it must be re-folded into the
+            // memoized base. Mirrors `write_slot_through`'s `mark_base_slot_dirty`.
+            dirtied.push((address, slot, new_in_layer2));
             if old != new {
                 diff.slots.push(SlotChange {
                     address,
@@ -2904,8 +2977,8 @@ impl EvmCache {
 
         // Drop the storage write-guard before taking `&mut self` for invalidation.
         drop(storage);
-        for address in dirtied {
-            self.mark_base_dirty(address);
+        for (address, slot, new_in_layer2) in dirtied {
+            self.mark_base_slot_dirty(address, slot, new_in_layer2);
         }
     }
 
@@ -2939,19 +3012,24 @@ impl EvmCache {
     /// backend on reads so the backend write is authoritative.
     fn write_slot_through(&mut self, address: Address, slot: U256, value: U256) {
         // Backend (layer 2): always write.
-        {
+        let new_in_layer2 = {
             let mut storage = self.blockchain_db.storage().write();
-            storage.entry(address).or_default().insert(slot, value);
-        }
+            storage
+                .entry(address)
+                .or_default()
+                .insert(slot, value)
+                .is_none()
+        };
 
         // Overlay (layer 1): write only if an overlay account already exists.
         if let Some(db_account) = self.db.cache.accounts.get_mut(&address) {
             db_account.storage.insert(slot, value);
+            note_layer1_slot(&mut self.layer1_dirty, address, slot);
         }
 
-        // Layer 2 changed → invalidate the memoized base for this address (D2:
+        // Layer 2 changed → invalidate the memoized base for this slot (D2:
         // over-invalidation when also shadowed by layer 1 is safe).
-        self.mark_base_dirty(address);
+        self.mark_base_slot_dirty(address, slot, new_in_layer2);
     }
 
     /// Read-modify-write one storage slot through a caller-supplied transform.
@@ -3536,6 +3614,7 @@ impl EvmCache {
         self.code_seeds.remove(&addr);
 
         // Layer 1: CacheDB overlay (accounts + their storage live together).
+        self.mark_layer1_account(addr);
         let overlay_removed = self.db.cache.accounts.remove(&addr).is_some();
 
         // Layer 2: BlockchainDb accounts + storage maps.
@@ -3609,6 +3688,7 @@ impl EvmCache {
     /// untouched. This is the in-place counterpart to the cross-thread
     /// [`snapshot`](Self::snapshot) / [`EvmOverlay`] path.
     pub fn restore(&mut self, checkpoint: crate::revm::database::Cache) {
+        self.layer1_full_rebuild = true;
         self.db.cache = checkpoint;
     }
 
@@ -3644,12 +3724,15 @@ impl EvmCache {
         //    (O(1) when layer 2 is unchanged since the last snapshot).
         self.refresh_base();
         let base = Arc::clone(self.base.as_ref().expect("refresh_base sets base"));
+        self.verify_base(&base);
 
         // 2. Fold layer 1 (the hot CacheDB overlay) into the snapshot's overlay
         //    maps + cleared/not-existing sets, applying the same classification as
         //    the legacy flatten (O(layer-1)).
         let mut overlay_accounts = HashMap::new();
-        let mut overlay_storage: HashMap<Address, Arc<HashMap<U256, U256>>> = HashMap::new();
+        let mut overlay_storage: HashMap<Address, SlotMap> = HashMap::new();
+        let dirty = std::mem::take(&mut self.layer1_dirty);
+        let full = std::mem::replace(&mut self.layer1_full_rebuild, false);
         let mut overlay_code_by_hash = HashMap::new();
         let mut storage_cleared = std::collections::HashSet::new();
         let mut accounts_not_existing = std::collections::HashSet::new();
@@ -3677,23 +3760,30 @@ impl EvmCache {
             // ALWAYS gets an `overlay_storage` entry, possibly empty), an absent
             // slot reads ZERO via `storage_cleared`, and the base is never consulted
             // for it. A non-cleared overlay account contributes its slots; absent
-            // slots fall through to the base on a read. Unchanged maps reuse the
-            // previous snapshot's `Arc`.
+            // slots fall through to the base on a read. Unchanged slots reuse the
+            // previous snapshot's allocations.
             if cleared || !db_account.storage.is_empty() {
-                let storage = &db_account.storage;
-                let shared = match self.prev_overlay.get(addr) {
-                    Some(prev) if slots_equal(prev, storage.len(), storage.iter()) => {
-                        Arc::clone(prev)
-                    }
-                    _ => Arc::new(storage.iter().map(|(k, v)| (*k, *v)).collect()),
+                let previous = self.layer1_prev.get(addr);
+                let hint = match (full, dirty.get(addr)) {
+                    (true, _) | (_, Some(None)) => SlotHint::Compare,
+                    (false, Some(Some(slots))) => SlotHint::Slots(slots),
+                    (false, None) => SlotHint::Untouched,
                 };
-                overlay_storage.insert(*addr, shared);
+                let slots = fold_slots(
+                    previous,
+                    hint,
+                    |slot| db_account.storage.get(slot).copied(),
+                    db_account.storage.len(),
+                    db_account.storage.iter(),
+                );
+                overlay_storage.insert(*addr, slots);
             }
             if cleared {
                 storage_cleared.insert(*addr);
             }
         }
-        self.prev_overlay = overlay_storage.clone();
+        self.layer1_prev = overlay_storage.clone();
+        self.verify_layer1(&overlay_storage);
 
         let block_hashes = self.snapshot_block_hashes();
         Arc::new(snapshot::EvmSnapshot {
@@ -3769,6 +3859,7 @@ impl EvmCache {
         if self.base.is_none() || self.base_full_rebuild {
             self.base = Some(Arc::new(self.build_base_full()));
             self.base_dirty.clear();
+            self.base_dirty_slots.clear();
             self.base_full_rebuild = false;
             return;
         }
@@ -3805,7 +3896,7 @@ impl EvmCache {
         }
 
         // Case 3: nothing changed → reuse the existing Arc unchanged.
-        if self.base_dirty.is_empty() {
+        if self.base_dirty.is_empty() && self.base_dirty_slots.is_empty() {
             return;
         }
 
@@ -3817,7 +3908,13 @@ impl EvmCache {
 
         let db_accounts = self.blockchain_db.accounts().read();
         let db_storage = self.blockchain_db.storage().read();
-        for addr in self.base_dirty.iter().copied() {
+        let dirty_addresses: HashSet<Address> = self
+            .base_dirty
+            .iter()
+            .chain(self.base_dirty_slots.keys())
+            .copied()
+            .collect();
+        for addr in dirty_addresses {
             // Account info: refresh from the current layer-2 account, or drop it if
             // the account no longer exists in layer 2 (e.g. after a purge).
             match db_accounts.get(&addr) {
@@ -3833,10 +3930,20 @@ impl EvmCache {
             // storage, or drop it if the account has no layer-2 storage anymore.
             match db_storage.get(&addr) {
                 Some(slots) => {
-                    let rebuilt: HashMap<U256, U256> =
-                        slots.iter().map(|(k, v)| (*k, *v)).collect();
+                    let hint = match (self.base_dirty.contains(&addr), self.base_dirty_slots.get(&addr))
+                    {
+                        (false, Some(written)) => SlotHint::Slots(written),
+                        _ => SlotHint::Compare,
+                    };
+                    let rebuilt = fold_slots(
+                        prev.storage.get(&addr),
+                        hint,
+                        |slot| slots.get(slot).copied(),
+                        slots.len(),
+                        slots.iter(),
+                    );
                     self.base_storage_lens.insert(addr, rebuilt.len());
-                    storage.insert(addr, Arc::new(rebuilt));
+                    storage.insert(addr, rebuilt);
                 }
                 None => {
                     storage.remove(&addr);
@@ -3861,6 +3968,52 @@ impl EvmCache {
             code_by_hash,
         }));
         self.base_dirty.clear();
+        self.base_dirty_slots.clear();
+    }
+
+    /// Debug check (`EVM_SNAPSHOT_VERIFY`): the memoized base equals a full
+    /// flatten of layer 2.
+    fn verify_base(&self, base: &snapshot::BaseState) {
+        if !snapshot_verify_enabled() {
+            return;
+        }
+        let db_storage = self.blockchain_db.storage().read();
+        assert_eq!(db_storage.len(), base.storage.len(), "base account set diverged");
+        db_storage.iter().for_each(|(addr, slots)| {
+            let expected = SlotMap::from_entries(slots.len(), slots.iter());
+            let got = base.storage.get(addr).expect("base lacks a layer-2 account");
+            assert!(got.same_entries(&expected), "base storage of {addr} diverged");
+        });
+    }
+
+    /// Debug check (`EVM_SNAPSHOT_VERIFY`): the folded layer-1 storage equals a
+    /// full fold of the live overlay.
+    fn verify_layer1(&self, folded: &HashMap<Address, SlotMap>) {
+        if !snapshot_verify_enabled() {
+            return;
+        }
+        let expected: HashMap<Address, SlotMap> = self
+            .db
+            .cache
+            .accounts
+            .iter()
+            .filter(|(_, account)| {
+                account.storage.len() > 0
+                    || matches!(
+                        account.account_state,
+                        AccountState::NotExisting | AccountState::StorageCleared
+                    )
+            })
+            .map(|(addr, account)| {
+                let slots = SlotMap::from_entries(account.storage.len(), account.storage.iter());
+                (*addr, slots)
+            })
+            .collect();
+        assert_eq!(expected.len(), folded.len(), "layer-1 account set diverged");
+        expected.iter().for_each(|(addr, slots)| {
+            let got = folded.get(addr).expect("layer-1 fold lacks an account");
+            assert!(got.same_entries(slots), "layer-1 storage of {addr} diverged");
+        });
     }
 
     /// Build the bytecode-by-hash index from a set of (layer-2) accounts, matching
@@ -3896,9 +4049,9 @@ impl EvmCache {
         {
             let db_storage = self.blockchain_db.storage().read();
             for (addr, slots) in db_storage.iter() {
-                let converted: HashMap<U256, U256> = slots.iter().map(|(k, v)| (*k, *v)).collect();
+                let converted = SlotMap::from_entries(slots.len(), slots.iter());
                 self.base_storage_lens.insert(*addr, converted.len());
-                storage.insert(*addr, Arc::new(converted));
+                storage.insert(*addr, converted);
             }
         }
         snapshot::BaseState {
@@ -3951,7 +4104,7 @@ impl EvmCache {
         //    only applies the cleared-as-ZERO rule for an address with an
         //    `overlay_storage` entry — so the cleared semantics must be expressed
         //    there for both snapshot constructors to read identically.
-        let mut overlay_storage: HashMap<Address, Arc<HashMap<U256, U256>>> = HashMap::new();
+        let mut overlay_storage: HashMap<Address, SlotMap> = HashMap::new();
         let mut storage_cleared = std::collections::HashSet::new();
         let mut accounts_not_existing = std::collections::HashSet::new();
         for (addr, db_account) in &self.db.cache.accounts {
@@ -3976,7 +4129,10 @@ impl EvmCache {
                 storage.remove(addr);
                 let account_storage: HashMap<U256, U256> =
                     db_account.storage.iter().map(|(k, v)| (*k, *v)).collect();
-                overlay_storage.insert(*addr, Arc::new(account_storage));
+                overlay_storage.insert(
+                    *addr,
+                    SlotMap::from_entries(account_storage.len(), account_storage.iter()),
+                );
             } else {
                 // Non-cleared: overlay slots win over base; fold them into base.
                 let account_storage = storage.entry(*addr).or_default();
@@ -3990,7 +4146,7 @@ impl EvmCache {
             accounts,
             storage: storage
                 .into_iter()
-                .map(|(addr, slots)| (addr, Arc::new(slots)))
+                .map(|(addr, slots)| (addr, SlotMap::from_entries(slots.len(), slots.iter())))
                 .collect(),
             code_by_hash,
         };
@@ -4045,6 +4201,26 @@ impl EvmCache {
     /// shadowed by layer 1 just re-folds that one account.
     fn mark_base_dirty(&mut self, address: Address) {
         self.base_dirty.insert(address);
+    }
+
+    /// Slot-precise [`mark_base_dirty`](Self::mark_base_dirty) for a controlled
+    /// single-slot layer-2 write. `new_in_layer2` keeps the recorded slot count in
+    /// step so the length scan in `refresh_base` does not widen the hint to the
+    /// whole account.
+    fn mark_base_slot_dirty(&mut self, address: Address, slot: U256, new_in_layer2: bool) {
+        if new_in_layer2 {
+            if let Some(len) = self.base_storage_lens.get_mut(&address) {
+                *len += 1;
+            }
+        }
+        if !self.base_dirty.contains(&address) {
+            self.base_dirty_slots.entry(address).or_default().insert(slot);
+        }
+    }
+
+    /// Re-compare a whole account's layer-1 storage at the next snapshot.
+    fn mark_layer1_account(&mut self, address: Address) {
+        self.layer1_dirty.insert(address, None);
     }
 
     /// Force a full rebuild of the memoized base on the next
@@ -4604,6 +4780,7 @@ impl EvmCache {
                 slot,
                 details: e.to_string(),
             })?;
+        note_layer1_slot(&mut self.layer1_dirty, address, slot);
         Ok(())
     }
 
@@ -4670,6 +4847,7 @@ impl EvmCache {
                 slot: hashed_balance_slot.into(),
                 details: e.to_string(),
             })?;
+        note_layer1_slot(&mut self.layer1_dirty, contract, hashed_balance_slot.into());
         Ok(())
     }
 
@@ -5496,6 +5674,7 @@ impl EvmCache {
     /// backend slots removed.
     fn purge_contract_storage_inner(&mut self, address: Address) -> usize {
         // Layer 1: Clear CacheDB overlay
+        self.mark_layer1_account(address);
         let cache_db_cleared = if let Some(db_account) = self.db.cache.accounts.get_mut(&address) {
             let count = db_account.storage.len();
             db_account.storage.clear();
@@ -5555,6 +5734,7 @@ impl EvmCache {
         let mut backend_removed = 0usize;
 
         // Layer 1: Remove specific slots from CacheDB overlay
+        self.mark_layer1_account(address);
         if let Some(db_account) = self.db.cache.accounts.get_mut(&address) {
             for slot in slots {
                 if db_account.storage.remove(slot).is_some() {
@@ -5602,6 +5782,7 @@ impl EvmCache {
 
         for address in addresses {
             // Layer 1: Clear CacheDB overlay
+            self.mark_layer1_account(address);
             if let Some(db_account) = self.db.cache.accounts.get_mut(&address) {
                 db_account.storage.clear();
             }
@@ -5652,6 +5833,7 @@ impl EvmCache {
     pub fn purge_all_storage(&mut self) -> usize {
         // Layer 1: Clear all storage in CacheDB overlay
         let mut cache_db_cleared = 0usize;
+        self.layer1_full_rebuild = true;
         for db_account in self.db.cache.accounts.values_mut() {
             cache_db_cleared += db_account.storage.len();
             db_account.storage.clear();
@@ -6668,6 +6850,7 @@ impl EvmCache {
     }
 
     fn build_evm(&mut self) -> CacheEvm<'_> {
+        self.layer1_full_rebuild = true;
         let local = self.make_local_context();
         let chain_id = self.chain_id;
         let mut evm = Context::mainnet()
@@ -6708,6 +6891,7 @@ impl EvmCache {
     }
 
     fn build_evm_with_inspector<INSP>(&mut self, inspector: INSP) -> InspectorCacheEvm<'_, INSP> {
+        self.layer1_full_rebuild = true;
         let local = self.make_local_context();
         let chain_id = self.chain_id;
         let mut evm = Context::mainnet()
@@ -7008,10 +7192,32 @@ mod core_tests {
         cache.insert_storage_slot(moving, U256::from(1), U256::from(9)).unwrap();
         let second = cache.snapshot();
 
-        assert!(Arc::ptr_eq(&first.overlay_storage[&steady], &second.overlay_storage[&steady]));
-        assert!(!Arc::ptr_eq(&first.overlay_storage[&moving], &second.overlay_storage[&moving]));
+        assert!(first.overlay_storage[&steady].ptr_eq(&second.overlay_storage[&steady]));
+        assert!(!first.overlay_storage[&moving].ptr_eq(&second.overlay_storage[&moving]));
         assert_eq!(first.storage_value(moving, U256::from(1)), Some(U256::from(8)));
         assert_eq!(second.storage_value(moving, U256::from(1)), Some(U256::from(9)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_shares_shards_of_a_large_account() {
+        let mut cache = offline_cache().await;
+        let pool_manager = Address::repeat_byte(0x33);
+        cache.db_mut().insert_account_info(pool_manager, AccountInfo::default());
+        let slot = |i: u64| U256::from(i).wrapping_mul(U256::from(0x9e37_79b9_7f4a_7c15u64));
+        (0..20_000u64).for_each(|i| {
+            cache.insert_storage_slot(pool_manager, slot(i), U256::from(i + 1)).unwrap();
+        });
+        let first = cache.snapshot();
+
+        cache.insert_storage_slot(pool_manager, slot(5), U256::from(99)).unwrap();
+        cache.insert_storage_slot(pool_manager, slot(77_000), U256::from(1)).unwrap();
+        let second = cache.snapshot();
+
+        let (before, after) = (&first.overlay_storage[&pool_manager], &second.overlay_storage[&pool_manager]);
+        assert!(before.shared_shards(after) >= 1022);
+        assert_eq!(after.get(&slot(5)), Some(&U256::from(99)));
+        assert_eq!(before.get(&slot(5)), Some(&U256::from(6)));
+        assert_eq!(after.len(), before.len() + 1);
     }
 
     #[test]

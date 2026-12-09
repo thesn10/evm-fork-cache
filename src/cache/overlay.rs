@@ -1631,7 +1631,12 @@ mod tests {
             accounts,
             storage: storage
                 .into_iter()
-                .map(|(addr, slots)| (addr, Arc::new(slots)))
+                .map(|(addr, slots)| {
+                    (
+                        addr,
+                        crate::cache::slot_map::SlotMap::from_entries(slots.len(), slots.iter()),
+                    )
+                })
                 .collect(),
             code_by_hash,
         };

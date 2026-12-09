@@ -44,6 +44,7 @@ use alloy_primitives::{Address, B256, U256};
 use crate::revm::primitives::hardfork::SpecId;
 use crate::revm::state::{AccountInfo, Bytecode};
 
+use super::slot_map::SlotMap;
 use crate::access_set::StorageAccessList;
 
 /// Memoized, immutable flatten of the **cold layer-2** index (Pillar A).
@@ -64,7 +65,7 @@ pub(crate) struct BaseState {
     /// Layer-2 storage, per account, **shared by `Arc`** so cloning a base — or
     /// rebuilding it for an unchanged account — is a handle copy, never a per-slot
     /// copy.
-    pub(crate) storage: HashMap<Address, Arc<HashMap<U256, U256>>>,
+    pub(crate) storage: HashMap<Address, SlotMap>,
     /// Bytecode by `code_hash`, derived from `accounts` at build time.
     pub(crate) code_by_hash: HashMap<B256, Bytecode>,
 }
@@ -90,7 +91,7 @@ pub struct EvmSnapshot {
     /// `StorageCleared` / `NotExisting`) ALWAYS has an entry here (possibly empty)
     /// so the cleared rule is decided without consulting the base. Maps whose
     /// content did not change since the previous snapshot are `Arc`-shared with it.
-    pub(crate) overlay_storage: HashMap<Address, Arc<HashMap<U256, U256>>>,
+    pub(crate) overlay_storage: HashMap<Address, SlotMap>,
     /// Bytecode introduced by layer 1 (checked before [`BaseState::code_by_hash`]).
     pub(crate) overlay_code_by_hash: HashMap<B256, Bytecode>,
     /// Accounts whose storage is locally complete (revm `StorageCleared` /

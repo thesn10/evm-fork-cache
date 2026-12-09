@@ -800,6 +800,7 @@ impl EvmCacheStateSnapshot {
             hashes.extend(self.backend_block_hashes);
         }
 
+        cache.layer1_full_rebuild = true;
         cache.db.cache = self.overlay;
         cache.token_decimals = self.token_decimals;
         cache.immutable_cache = self.immutable_cache;
