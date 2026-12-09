@@ -88,8 +88,9 @@ pub struct EvmSnapshot {
     pub(crate) overlay_accounts: HashMap<Address, AccountInfo>,
     /// Layer-1 storage delta, per account. A cleared account (revm
     /// `StorageCleared` / `NotExisting`) ALWAYS has an entry here (possibly empty)
-    /// so the cleared rule is decided without consulting the base.
-    pub(crate) overlay_storage: HashMap<Address, HashMap<U256, U256>>,
+    /// so the cleared rule is decided without consulting the base. Maps whose
+    /// content did not change since the previous snapshot are `Arc`-shared with it.
+    pub(crate) overlay_storage: HashMap<Address, Arc<HashMap<U256, U256>>>,
     /// Bytecode introduced by layer 1 (checked before [`BaseState::code_by_hash`]).
     pub(crate) overlay_code_by_hash: HashMap<B256, Bytecode>,
     /// Accounts whose storage is locally complete (revm `StorageCleared` /
