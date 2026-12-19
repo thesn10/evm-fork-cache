@@ -111,8 +111,8 @@ futures = "0.3"
 bincode = "1.3"
 foundry-fork-db = { version = "0.22", optional = true }
 foundry-fork-db2 = { package = "foundry-fork-db", version = "0.26", optional = true }
-revm = { version = "34.0", features = ["std", "serde", "optional_eip3607", "optional_no_base_fee", "optional_balance_check"], optional = true }
-revm2 = { package = "revm", version = "38.0", features = ["std", "serde", "optional_eip3607", "optional_no_base_fee", "optional_balance_check"], optional = true }
+revm = { version = "34.0", features = ["std", "serde", "optional_eip3607", "optional_no_base_fee", "optional_balance_check", "optional_fee_charge"], optional = true }
+revm2 = { package = "revm", version = "38.0", features = ["std", "serde", "optional_eip3607", "optional_no_base_fee", "optional_balance_check", "optional_fee_charge"], optional = true }
 # Pulled by `reactive-ws` only to select rustls' `ring` crypto provider for the
 # alloy WebSocket (wss://) TLS path. If a transitive dep also enabled aws-lc-rs,
 # rustls 0.23 would have no unambiguous process default and a wss:// connection
