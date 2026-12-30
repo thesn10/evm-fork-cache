@@ -13283,6 +13283,7 @@ pub struct AlloySubscriber<P, N: Network = Ethereum> {
     /// bounded request budget.
     preconfirmed_unavailable_receipts: HashSet<B256>,
     last_certified_canonical_head: Option<BlockRef>,
+    confirmed_positions: ConfirmedPositions,
     /// When the canonical head was last certified against the provider.
     ///
     /// A Flashblocks endpoint replaces the `newHeads` subscription with a
@@ -13337,6 +13338,83 @@ struct SubscriberOwnerReconcilePlan<N: Network = Ethereum> {
 struct SubscriberOwnerCatchup {
     logs: Vec<Log>,
     certified: BlockRef,
+}
+
+/// Request savings a caller opts into for
+/// [`AlloySubscriber::reconcile_interest_owners_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubscriberOwnerReconcileOptions {
+    /// The caller already holds `through` as canonical; only the check after the logs remains.
+    pub target_preverified: bool,
+    /// Skip re-checking start blocks confirmed earlier, until a reorg or disconnect is observed.
+    pub remember_confirmed_positions: bool,
+}
+
+const CONFIRMED_POSITIONS_CAPACITY: usize = 64;
+
+/// Start blocks already proven canonical, forgotten on any sign of a changed chain.
+#[derive(Default)]
+struct ConfirmedPositions {
+    blocks: VecDeque<BlockRef>,
+    head: Option<BlockRef>,
+    target: Option<BlockRef>,
+    revision: u64,
+}
+
+impl ConfirmedPositions {
+    fn contains(&self, position: &BlockRef) -> bool {
+        self.blocks
+            .iter()
+            .any(|block| block.number == position.number && block.hash == position.hash)
+    }
+
+    fn insert(&mut self, position: BlockRef) {
+        if self.contains(&position) {
+            return;
+        }
+        if self.blocks.len() == CONFIRMED_POSITIONS_CAPACITY {
+            self.blocks.pop_front();
+        }
+        self.blocks.push_back(position);
+    }
+
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.head = None;
+        self.target = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// A live header; going back to another block means the chain changed.
+    fn observe_head(&mut self, seen: BlockRef) {
+        let regressed = self
+            .head
+            .is_some_and(|head| seen.number < head.number && !self.contains(&seen));
+        if regressed || self.contradicts(&seen) {
+            self.clear();
+        }
+        self.head = Some(seen);
+    }
+
+    /// A catch-up target, which may lag the live head without any reorg.
+    fn observe_target(&mut self, seen: BlockRef) {
+        if self.contradicts(&seen) {
+            self.clear();
+        }
+        self.target = Some(seen);
+    }
+
+    fn contradicts(&self, seen: &BlockRef) -> bool {
+        self.head
+            .iter()
+            .chain(&self.target)
+            .chain(&self.blocks)
+            .any(|known| {
+                (seen.number == known.number && seen.hash != known.hash)
+                    || (known.number.checked_add(1) == Some(seen.number)
+                        && seen.parent_hash.is_some_and(|parent| parent != known.hash))
+            })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -13445,6 +13523,7 @@ impl<P, N: Network> AlloySubscriber<P, N> {
             preconfirmed_receipted_transactions: HashSet::new(),
             preconfirmed_unavailable_receipts: HashSet::new(),
             last_certified_canonical_head: None,
+            confirmed_positions: ConfirmedPositions::default(),
             last_canonical_head_certification: None,
             sealed_block_pending_certification: false,
             attestable_canonical_head: None,
@@ -14953,6 +15032,7 @@ impl<P, N: Network> AlloySubscriber<P, N> {
         self.next_log_source_id = 0;
         self.sources_dirty = true;
         self.last_certified_canonical_head = None;
+        self.confirmed_positions.clear();
         self.last_canonical_head_certification = None;
         self.sealed_block_pending_certification = false;
         self.attestable_canonical_head = None;
@@ -16219,6 +16299,33 @@ where
     where
         P: Clone,
     {
+        self.reconcile_interest_owners_with_options(
+            epochs,
+            through,
+            SubscriberOwnerReconcileOptions::default(),
+        )
+        .await
+    }
+
+    /// [`reconcile_interest_owners`](Self::reconcile_interest_owners) with fewer
+    /// block checks. The check of `through` after the logs always runs.
+    ///
+    /// Remembered start blocks are dropped on removed logs, contradicting heads,
+    /// stream loss, block mismatches and replaced registrations. A reorg this
+    /// subscriber never observes leaves them in place.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`reconcile_interest_owners`](Self::reconcile_interest_owners).
+    pub async fn reconcile_interest_owners_with_options(
+        &mut self,
+        epochs: &[SubscriberOwnerEpoch],
+        through: BlockRef,
+        options: SubscriberOwnerReconcileOptions,
+    ) -> Result<Vec<SubscriberOwnerProgress>, SubscriberOwnerError>
+    where
+        P: Clone,
+    {
         if epochs.is_empty() {
             return Ok(Vec::new());
         }
@@ -16293,7 +16400,20 @@ where
         self.ensure_streams().await?;
         let provider = self.provider.clone();
         let filters = merged_owner_reconcile_filters(&plans, through.number);
-        let retained = plans.iter().map(|plan| plan.retained).collect();
+        self.confirmed_positions.observe_target(through);
+        let (skipped, retained): (Vec<BlockRef>, Vec<BlockRef>) = plans
+            .iter()
+            .map(|plan| plan.retained)
+            .partition(|position| {
+                options.remember_confirmed_positions && self.confirmed_positions.contains(position)
+            });
+        // Positions the target header does not already prove get their own provider check.
+        let checked: Vec<BlockRef> = retained
+            .iter()
+            .copied()
+            .filter(|position| !target_certifies_position(&through, position))
+            .collect();
+        let revision = self.confirmed_positions.revision;
         let target_epochs: HashSet<_> = plans.iter().map(|plan| plan.epoch.clone()).collect();
         let fetch = fetch_owner_catchup::<P, N>(
             provider,
@@ -16301,7 +16421,7 @@ where
             retained,
             through,
             SubscriberOwnerCatchupOptions {
-                target_preverified: false,
+                target_preverified: options.target_preverified,
                 max_logs: self.config.max_pending_records,
                 max_log_bytes: self.config.max_backfill_log_bytes,
                 max_requests_in_flight: self.config.max_reconcile_requests_in_flight,
@@ -16309,8 +16429,28 @@ where
             },
             Arc::clone(&self.rpc_counters),
         );
-        let SubscriberOwnerCatchup { logs, certified } =
-            self.drive_reconcile_fetch(fetch, &target_epochs).await?;
+        let fetched = self.drive_reconcile_fetch(fetch, &target_epochs).await;
+        if matches!(fetched, Err(SubscriberOwnerError::BlockMismatch { .. })) {
+            self.confirmed_positions.clear();
+        }
+        let SubscriberOwnerCatchup { logs, certified } = fetched?;
+
+        // A reorg seen while fetching voids the skips, so check those blocks after all.
+        if self.confirmed_positions.revision != revision {
+            for position in &skipped {
+                verify_provider_reconcile_target::<P, N>(
+                    &self.provider,
+                    position,
+                    &self.rpc_counters,
+                    SubscriberRpcCause::OwnerReconcile,
+                )
+                .await?;
+            }
+        } else if options.remember_confirmed_positions {
+            checked
+                .into_iter()
+                .for_each(|position| self.confirmed_positions.insert(position));
+        }
 
         let records = logs
             .into_iter()
@@ -17362,6 +17502,7 @@ where
                 ));
             };
 
+            self.invalidate_confirmed_positions(&event);
             match event {
                 SubscriberEvent::StreamTerminated(source) => {
                     if source.is_external_flashblocks() {
@@ -17417,6 +17558,31 @@ where
                     return Ok(Some(event));
                 }
             }
+        }
+    }
+
+    /// Drop remembered start blocks when a live event signals a reorg or lost delivery.
+    fn invalidate_confirmed_positions(&mut self, event: &SubscriberEvent<N>) {
+        let stale = match event {
+            SubscriberEvent::StreamTerminated(source)
+            | SubscriberEvent::StreamGap { source, .. } => !source.is_flashblocks(),
+            SubscriberEvent::Log { log, .. } => log.removed,
+            SubscriberEvent::Logs(logs) | SubscriberEvent::BackfilledLogs { logs, .. } => {
+                logs.iter().any(|log| log.removed)
+            }
+            SubscriberEvent::BlockHeader { header, .. } => {
+                self.confirmed_positions.observe_head(BlockRef {
+                    number: header.number(),
+                    hash: header.hash(),
+                    parent_hash: Some(header.parent_hash()),
+                    timestamp: Some(header.timestamp()),
+                });
+                false
+            }
+            _ => false,
+        };
+        if stale {
+            self.confirmed_positions.clear();
         }
     }
 
@@ -25358,10 +25524,7 @@ where
     }
     let mut certified_positions = HashSet::new();
     for position in retained {
-        let target_certifies_position = position == through
-            || (position.number.checked_add(1) == Some(through.number)
-                && through.parent_hash == Some(position.hash));
-        if !target_certifies_position && certified_positions.insert(position) {
+        if !target_certifies_position(&through, &position) && certified_positions.insert(position) {
             let _ = verify_provider_reconcile_target::<P, N>(
                 &provider,
                 &position,
@@ -25413,6 +25576,12 @@ where
         verify_provider_reconcile_target::<P, N>(&provider, &through, counters, options.cause)
             .await?;
     Ok(SubscriberOwnerCatchup { logs, certified })
+}
+
+fn target_certifies_position(through: &BlockRef, position: &BlockRef) -> bool {
+    position == through
+        || (position.number.checked_add(1) == Some(through.number)
+            && through.parent_hash == Some(position.hash))
 }
 
 async fn verify_provider_reconcile_target<P, N>(
@@ -25624,6 +25793,150 @@ pub enum SubscriberError {
 /// live path: on a Flashblocks endpoint it replaces the `newHeads` subscription
 /// with a fixed-interval poll, so it bills a request per tick regardless of
 /// whether the head actually moved.
+#[cfg(all(test, feature = "reactive-ws"))]
+mod reconcile_block_check_tests {
+    use super::*;
+    use crate::alloy_provider::{ProviderBuilder, RootProvider};
+    use crate::alloy_rpc_types_eth::{Block, Header};
+    use crate::alloy_transport::mock::Asserter;
+
+    type TestSubscriber = AlloySubscriber<RootProvider<Ethereum>, Ethereum>;
+
+    fn block(number: u64) -> BlockRef {
+        BlockRef {
+            number,
+            hash: B256::repeat_byte(number as u8),
+            parent_hash: Some(B256::repeat_byte(number as u8 - 1)),
+            timestamp: Some(number),
+        }
+    }
+
+    fn rpc_block(number: u64) -> Option<Block> {
+        Some(Block::empty(Header {
+            hash: block(number).hash,
+            inner: crate::alloy_consensus::Header {
+                number,
+                parent_hash: B256::repeat_byte(number as u8 - 1),
+                timestamp: number,
+                ..Default::default()
+            },
+            total_difficulty: None,
+            size: None,
+        }))
+    }
+
+    fn subscriber(asserter: &Asserter) -> TestSubscriber {
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_mocked_client(asserter.clone());
+        let mut subscriber = AlloySubscriber::new(
+            provider,
+            SubscriberMode::PubSub,
+            SubscriberConfig::default(),
+        );
+        subscriber.chain_id = Some(1);
+        subscriber
+    }
+
+    /// Catch a fresh owner up from block 5 through block 9 and count the block requests.
+    async fn catch_up(
+        subscriber: &mut TestSubscriber,
+        owner: &str,
+        options: SubscriberOwnerReconcileOptions,
+    ) -> u64 {
+        let interest = ReactiveInterest::Logs(LogInterest {
+            provider_filter: Filter::new().address(Address::repeat_byte(0x42)),
+            local_matcher: None,
+            route_key: None,
+        });
+        let epoch = subscriber
+            .stage_interest_owner(
+                HandlerId::new(owner),
+                std::slice::from_ref(&interest),
+                SubscriberOwnerStart::PostBlock(block(5)),
+            )
+            .unwrap();
+        subscriber.state = AlloySubscriberState::Empty;
+        subscriber.sources_dirty = false;
+        subscriber.reset_rpc_stats();
+        subscriber
+            .reconcile_interest_owners_with_options(&[epoch], block(9), options)
+            .await
+            .unwrap();
+        subscriber
+            .rpc_stats()
+            .by_method(SubscriberRpcMethod::EthGetBlockByNumber)
+    }
+
+    #[tokio::test]
+    async fn preverified_target_keeps_only_the_check_after_the_logs() {
+        let asserter = Asserter::new();
+        asserter.push_success(&rpc_block(5));
+        asserter.push_success(&Vec::<Log>::new());
+        asserter.push_success(&rpc_block(9));
+        let options = SubscriberOwnerReconcileOptions {
+            target_preverified: true,
+            ..Default::default()
+        };
+
+        let checks = catch_up(&mut subscriber(&asserter), "a", options).await;
+
+        assert_eq!(checks, 2);
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_position_is_checked_once_until_a_reorg() {
+        let asserter = Asserter::new();
+        let mut subscriber = subscriber(&asserter);
+        let options = SubscriberOwnerReconcileOptions {
+            target_preverified: true,
+            remember_confirmed_positions: true,
+        };
+        let push = |position: bool| {
+            if position {
+                asserter.push_success(&rpc_block(5));
+            }
+            asserter.push_success(&Vec::<Log>::new());
+            asserter.push_success(&rpc_block(9));
+        };
+
+        push(true);
+        assert_eq!(catch_up(&mut subscriber, "a", options).await, 2);
+        push(false);
+        assert_eq!(catch_up(&mut subscriber, "b", options).await, 1);
+
+        subscriber.invalidate_confirmed_positions(&SubscriberEvent::Logs(vec![Log {
+            removed: true,
+            ..Default::default()
+        }]));
+        push(true);
+        assert_eq!(catch_up(&mut subscriber, "c", options).await, 2);
+        assert!(asserter.read_q().is_empty());
+    }
+
+    #[test]
+    fn contradicting_heads_forget_confirmed_positions() {
+        let fork = |number| BlockRef {
+            hash: B256::repeat_byte(0xff),
+            parent_hash: Some(B256::repeat_byte(0xfe)),
+            ..block(number)
+        };
+
+        for seen in [fork(5), fork(6), fork(9), fork(8)] {
+            let mut confirmed = ConfirmedPositions::default();
+            confirmed.insert(block(5));
+            confirmed.observe_head(block(9));
+            confirmed.observe_head(block(10));
+            confirmed.observe_target(block(7));
+            assert!(confirmed.contains(&block(5)));
+
+            confirmed.observe_head(seen);
+            assert!(!confirmed.contains(&block(5)), "{seen:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod canonical_head_rpc_stats_tests {
     use super::*;

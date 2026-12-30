@@ -12,6 +12,10 @@ surface freezes at 1.0.
 
 ## [Unreleased]
 
+- Add `AlloySubscriber::reconcile_interest_owners_with_options` and
+  `SubscriberOwnerReconcileOptions`: a caller can skip the check of `through`
+  before the logs, and remember confirmed start blocks until a reorg or
+  disconnect is observed. `reconcile_interest_owners` is unchanged.
 - Add `EvmCache::from_backend_with_header`: share a `SharedBackend` between caches
   with the full block env of an already fetched header, without extra RPC.
 - Add `StorageSharding`, set through `EvmCacheBuilder::storage_sharding` or
