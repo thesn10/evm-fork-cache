@@ -12,6 +12,8 @@ surface freezes at 1.0.
 
 ## [Unreleased]
 
+- Add `EvmCache::from_backend_with_header`: share a `SharedBackend` between caches
+  with the full block env of an already fetched header, without extra RPC.
 - Add `StorageSharding`, set through `EvmCacheBuilder::storage_sharding` or
   `EvmCache::set_storage_sharding`: snapshots can keep accounts flat, split large
   ones into a fixed number of shared maps, or (default) grow that number with the

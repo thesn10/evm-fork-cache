@@ -2457,6 +2457,45 @@ impl EvmCache {
         }
     }
 
+    /// [`from_backend`](Self::from_backend) with the full block env of `header`, without any RPC.
+    ///
+    /// `header` must be the header of `block` on chain `chain_id`; it is not verified.
+    /// The backend is not re-pinned, and the same sharing rules apply.
+    pub fn from_backend_with_header<H: BlockHeader>(
+        backend: SharedBackend,
+        blockchain_db: BlockchainDb,
+        block: BlockId,
+        chain_id: u64,
+        header: &H,
+        spec_id: SpecId,
+    ) -> Self {
+        let number = header.number();
+        let block_env_source = match block {
+            BlockId::Hash(hash) => BlockEnvSource::VerifiedHash {
+                number,
+                hash: hash.block_hash,
+            },
+            BlockId::Number(_) => BlockEnvSource::HeaderNumber(number),
+        };
+
+        let mut cache = Self::from_backend(
+            backend,
+            blockchain_db,
+            block,
+            chain_id,
+            Some(number),
+            header.base_fee_per_gas(),
+            spec_id,
+        );
+        cache.coinbase = Some(header.beneficiary());
+        cache.prevrandao = header.mix_hash();
+        cache.block_gas_limit = Some(header.gas_limit());
+        cache.timestamp_override = Some(header.timestamp());
+        cache.block_env_source = Some(block_env_source);
+
+        cache
+    }
+
     /// Flush the cache state to disk.
     ///
     /// This persists:
@@ -7969,6 +8008,51 @@ mod core_tests {
 
         assert_eq!(child.block_number(), block_num);
         assert_eq!(child.basefee(), basefee_val);
+    }
+
+    #[test]
+    fn from_backend_with_header_snapshots_full_block_env() {
+        use crate::alloy_consensus::Header;
+        use crate::alloy_provider::RootProvider;
+        use crate::alloy_rpc_client::RpcClient;
+        use crate::alloy_transport::mock::Asserter;
+
+        let client = RpcClient::mocked(Asserter::new());
+        let provider = RootProvider::<AnyNetwork>::new(client);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let parent = rt.block_on(EvmCache::new(Arc::new(provider)));
+
+        let header = Header {
+            number: 148_252_680,
+            base_fee_per_gas: Some(50),
+            timestamp: 1_700_000_000,
+            beneficiary: Address::repeat_byte(0xC0),
+            gas_limit: 30_000_000,
+            mix_hash: B256::repeat_byte(0x77),
+            ..Default::default()
+        };
+        let hash = B256::repeat_byte(0xAB);
+        let mut child = EvmCache::from_backend_with_header(
+            parent.unchecked_backend().clone(),
+            parent.unchecked_blockchain_db().clone(),
+            BlockId::from(hash),
+            42161,
+            &header,
+            SpecId::CANCUN,
+        );
+
+        let snapshot = child.snapshot();
+        assert_eq!(snapshot.block_number, Some(header.number));
+        assert_eq!(snapshot.basefee, header.base_fee_per_gas);
+        assert_eq!(snapshot.timestamp, Some(header.timestamp));
+        assert_eq!(snapshot.coinbase, Some(header.beneficiary));
+        assert_eq!(snapshot.gas_limit, Some(header.gas_limit));
+        assert_eq!(snapshot.prevrandao, Some(header.mix_hash));
+        assert_eq!(snapshot.block_context_hash, Some(hash));
+        assert_eq!(snapshot.chain_id, 42161);
     }
 
     #[test]
