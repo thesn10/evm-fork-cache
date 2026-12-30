@@ -1634,7 +1634,11 @@ mod tests {
                 .map(|(addr, slots)| {
                     (
                         addr,
-                        crate::cache::slot_map::SlotMap::from_entries(slots.len(), slots.iter()),
+                        crate::cache::slot_map::SlotMap::from_entries(
+                            crate::cache::StorageSharding::default(),
+                            slots.len(),
+                            slots.iter(),
+                        ),
                     )
                 })
                 .collect(),

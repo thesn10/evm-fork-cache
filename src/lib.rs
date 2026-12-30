@@ -296,8 +296,9 @@ pub use cache::{
     DurableCheckpointStore, EvmCache, EvmCacheBuilder, EvmOverlay, EvmSnapshot,
     LoadedDurableCheckpoint, PrewarmReport, ReadSetHydrationFailure, ReadSetHydrationReport,
     ReadSetWarmupBatch, ReadSetWarmupCall, ReadSetWarmupConfig, ReadSetWarmupError,
-    ReadSetWarmupReport, ReadSetWarmupStrategy, StorageBatchConfig, StorageFetchStrategy, TxConfig,
-    account_proof_fetcher, point_read_storage_fetcher, provider_storage_fetcher,
+    ReadSetWarmupReport, ReadSetWarmupStrategy, StorageBatchConfig, StorageFetchStrategy,
+    StorageSharding, TxConfig, account_proof_fetcher, point_read_storage_fetcher,
+    provider_storage_fetcher,
 };
 #[cfg(feature = "reactive")]
 pub use cold_start::{

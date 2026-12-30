@@ -42,6 +42,7 @@ pub use read_set::{
     ReadSetWarmupCall, ReadSetWarmupConfig, ReadSetWarmupError, ReadSetWarmupReport,
     ReadSetWarmupStrategy,
 };
+pub use slot_map::StorageSharding;
 pub use slot_observations::SlotObservationTracker;
 pub use snapshot::EvmSnapshot;
 
@@ -560,6 +561,7 @@ enum SlotHint<'a> {
 /// The slot map for one account: derived from `previous` using what `hint` says
 /// changed, so unchanged parts keep sharing their allocations.
 fn fold_slots<'a, I>(
+    sharding: StorageSharding,
     previous: Option<&SlotMap>,
     hint: SlotHint<'_>,
     current: impl Fn(&U256) -> Option<U256>,
@@ -574,15 +576,16 @@ where
         (Some(prev), SlotHint::Slots(slots)) => {
             let updates: Vec<SlotUpdate> =
                 slots.iter().map(|slot| (*slot, current(slot))).collect();
-            prev.patched(&updates)
+            prev.patched(sharding, &updates)
         }
-        (prev, _) => SlotMap::refreshed(prev, len, entries),
+        (prev, _) => SlotMap::refreshed(sharding, prev, len, entries),
     }
 }
 
 /// The layer-1 slots of a non-cleared account that `base` lacks or holds with
 /// another value; `None` when there are none. `previous` is the last difference.
 fn fold_difference<S: std::hash::BuildHasher>(
+    sharding: StorageSharding,
     previous: Option<&SlotMap>,
     layer1: SlotHint<'_>,
     layer2: SlotHint<'_>,
@@ -597,7 +600,7 @@ fn fold_difference<S: std::hash::BuildHasher>(
         (SlotHint::Compare, _) | (_, SlotHint::Compare) => {
             let entries = current.iter().filter(|(slot, value)| differs(slot, value));
             let len = entries.clone().count();
-            return (len > 0).then(|| SlotMap::refreshed(previous, len, entries));
+            return (len > 0).then(|| SlotMap::refreshed(sharding, previous, len, entries));
         }
         (SlotHint::Slots(slots), SlotHint::Untouched) => (slots, &none),
         (SlotHint::Untouched, SlotHint::Slots(slots)) => (&none, slots),
@@ -613,8 +616,8 @@ fn fold_difference<S: std::hash::BuildHasher>(
         .collect();
     // No previous entry means an empty difference, not an unknown one.
     let slots = match previous {
-        Some(previous) => previous.patched(&updates),
-        None => SlotMap::from_entries(0, std::iter::empty()).patched(&updates),
+        Some(previous) => previous.patched(sharding, &updates),
+        None => SlotMap::from_entries(sharding, 0, std::iter::empty()).patched(sharding, &updates),
     };
     (slots.len() > 0).then_some(slots)
 }
@@ -1221,6 +1224,7 @@ pub struct EvmCacheBuilder<P> {
     cache_config: Option<CacheConfig>,
     spec_id: SpecId,
     shared_memory_capacity: SharedMemoryCapacity,
+    storage_sharding: StorageSharding,
     storage_batch_config: StorageBatchConfig,
     storage_fetch_strategy: StorageFetchStrategy,
     chain_id: Option<u64>,
@@ -1240,6 +1244,7 @@ where
             cache_config: None,
             spec_id: SpecId::CANCUN,
             shared_memory_capacity: SharedMemoryCapacity::default(),
+            storage_sharding: StorageSharding::default(),
             storage_batch_config: StorageBatchConfig::default(),
             storage_fetch_strategy: StorageFetchStrategy::default(),
             chain_id: None,
@@ -1328,6 +1333,15 @@ where
         self
     }
 
+    /// Choose how snapshots split the storage of large accounts into shared maps.
+    ///
+    /// Affects the memory and time a snapshot takes, never the values it reads.
+    /// See [`StorageSharding`] for the trade-offs and the default.
+    pub fn storage_sharding(mut self, sharding: StorageSharding) -> Self {
+        self.storage_sharding = sharding;
+        self
+    }
+
     /// Set the concrete storage batch-fetch configuration for this cache instance.
     ///
     /// The config controls the batch size and concurrency used by the
@@ -1413,6 +1427,7 @@ where
     /// [`try_build`](Self::try_build) instead.
     pub async fn build(self) -> EvmCache {
         let explicit_chain_id = self.chain_id;
+        let storage_sharding = self.storage_sharding;
         let provider = self.provider.clone();
         let strategy = self.storage_fetch_strategy;
         let storage_batch_config = self.storage_batch_config;
@@ -1431,6 +1446,7 @@ where
         if let Some(chain_id) = explicit_chain_id {
             cache.set_chain_id(chain_id);
         }
+        cache.set_storage_sharding(storage_sharding);
         apply_storage_fetch_strategy(&mut cache, provider, strategy, storage_batch_config);
         cache
     }
@@ -1452,6 +1468,7 @@ where
     /// [`advance_block`](EvmCache::advance_block) enforces them too.
     pub async fn try_build(self) -> Result<EvmCache, BlockContextError> {
         let explicit_chain_id = self.chain_id;
+        let storage_sharding = self.storage_sharding;
         let reqs = self.block_context_requirements;
         let block = self.block;
         let provider = self.provider.clone();
@@ -1471,6 +1488,7 @@ where
         if let Some(chain_id) = explicit_chain_id {
             cache.set_chain_id(chain_id);
         }
+        cache.set_storage_sharding(storage_sharding);
         cache.set_block_context_requirements(reqs);
         apply_storage_fetch_strategy(&mut cache, provider.clone(), strategy, storage_batch_config);
 
@@ -1716,6 +1734,8 @@ pub struct EvmCache {
     /// uncontrolled lazy-fetch growth that bypasses the write funnel. Not
     /// serialized.
     base_storage_lens: HashMap<Address, usize>,
+    /// How snapshot storage maps are split. Not serialized.
+    storage_sharding: StorageSharding,
     /// Resolved per-context EVM shared-memory pre-allocation (bytes), from the
     /// [`SharedMemoryCapacity`] at construction (resolving `Auto` against the loaded
     /// state). Propagated to each [`EvmSnapshot`] so snapshot-backed overlays
@@ -2334,6 +2354,7 @@ impl EvmCache {
             base_dirty_slots: HashMap::new(),
             base_full_rebuild: false,
             base_storage_lens: HashMap::new(),
+            storage_sharding: StorageSharding::default(),
             shared_memory_capacity,
         }
     }
@@ -2431,6 +2452,7 @@ impl EvmCache {
             base_dirty_slots: HashMap::new(),
             base_full_rebuild: false,
             base_storage_lens: HashMap::new(),
+            storage_sharding: StorageSharding::default(),
             shared_memory_capacity: DEFAULT_SHARED_MEMORY_CAPACITY,
         }
     }
@@ -3725,6 +3747,22 @@ impl EvmCache {
         }
     }
 
+    /// How snapshots split the storage of large accounts into shared maps.
+    pub fn storage_sharding(&self) -> StorageSharding {
+        self.storage_sharding
+    }
+
+    /// Change how snapshots split the storage of large accounts.
+    ///
+    /// Prefer [`EvmCacheBuilder::storage_sharding`]. A change rebuilds the storage
+    /// maps at the next [`snapshot`](Self::snapshot); existing snapshots keep theirs.
+    pub fn set_storage_sharding(&mut self, sharding: StorageSharding) {
+        if self.storage_sharding != sharding {
+            self.storage_sharding = sharding;
+            self.invalidate_base();
+        }
+    }
+
     /// Take a low-level, same-thread checkpoint of the CacheDB overlay for
     /// in-place restore.
     ///
@@ -3836,6 +3874,7 @@ impl EvmCache {
             let slots = if cleared {
                 storage_cleared.insert(*addr);
                 Some(fold_slots(
+                    self.storage_sharding,
                     previous,
                     hint,
                     |slot| db_account.storage.get(slot).copied(),
@@ -3844,6 +3883,7 @@ impl EvmCache {
                 ))
             } else {
                 fold_difference(
+                    self.storage_sharding,
                     previous,
                     hint,
                     base_changes.hint(addr),
@@ -4015,6 +4055,7 @@ impl EvmCache {
             match db_storage.get(&addr) {
                 Some(slots) => {
                     let rebuilt = fold_slots(
+                        self.storage_sharding,
                         prev.storage.get(&addr),
                         changes.hint(&addr),
                         |slot| slots.get(slot).copied(),
@@ -4058,7 +4099,7 @@ impl EvmCache {
         let db_storage = self.blockchain_db.storage().read();
         assert_eq!(db_storage.len(), base.storage.len(), "base account set diverged");
         db_storage.iter().for_each(|(addr, slots)| {
-            let expected = SlotMap::from_entries(slots.len(), slots.iter());
+            let expected = SlotMap::from_entries(self.storage_sharding, slots.len(), slots.iter());
             let got = base.storage.get(addr).expect("base lacks a layer-2 account");
             assert!(got.same_entries(&expected), "base storage of {addr} diverged");
         });
@@ -4090,7 +4131,7 @@ impl EvmCache {
                     .map(|(slot, value)| (*slot, *value))
                     .collect();
                 (cleared || !slots.is_empty())
-                    .then(|| (*addr, SlotMap::from_entries(slots.len(), slots.iter())))
+                    .then(|| (*addr, SlotMap::from_entries(self.storage_sharding, slots.len(), slots.iter())))
             })
             .collect();
         assert_eq!(expected.len(), folded.len(), "layer-1 account set diverged");
@@ -4133,7 +4174,7 @@ impl EvmCache {
         {
             let db_storage = self.blockchain_db.storage().read();
             for (addr, slots) in db_storage.iter() {
-                let converted = SlotMap::from_entries(slots.len(), slots.iter());
+                let converted = SlotMap::from_entries(self.storage_sharding, slots.len(), slots.iter());
                 self.base_storage_lens.insert(*addr, converted.len());
                 storage.insert(*addr, converted);
             }
@@ -4215,7 +4256,7 @@ impl EvmCache {
                     db_account.storage.iter().map(|(k, v)| (*k, *v)).collect();
                 overlay_storage.insert(
                     *addr,
-                    SlotMap::from_entries(account_storage.len(), account_storage.iter()),
+                    SlotMap::from_entries(self.storage_sharding, account_storage.len(), account_storage.iter()),
                 );
             } else {
                 // Non-cleared: overlay slots win over base; fold them into base.
@@ -4230,7 +4271,7 @@ impl EvmCache {
             accounts,
             storage: storage
                 .into_iter()
-                .map(|(addr, slots)| (addr, SlotMap::from_entries(slots.len(), slots.iter())))
+                .map(|(addr, slots)| (addr, SlotMap::from_entries(self.storage_sharding, slots.len(), slots.iter())))
                 .collect(),
             code_by_hash,
         };
@@ -7402,6 +7443,44 @@ mod core_tests {
         });
         assert_eq!(first.storage_value(account, slot(5)), Some(U256::from(6)));
         assert_eq!(second.storage_value(account, slot(5)), Some(U256::from(99)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_sharding_reaches_both_snapshot_tiers() {
+        let account = Address::repeat_byte(0x68);
+        let client = crate::alloy_rpc_client::RpcClient::mocked(
+            crate::alloy_provider::mock::Asserter::new(),
+        );
+        let provider = crate::alloy_provider::RootProvider::<AnyNetwork>::new(client);
+        let fixed = StorageSharding::Fixed {
+            threshold: 4,
+            shards: 2,
+        };
+        let mut cache = EvmCache::builder(Arc::new(provider))
+            .storage_sharding(fixed)
+            .build()
+            .await;
+        assert_eq!(cache.storage_sharding(), fixed);
+
+        cache
+            .db_mut()
+            .insert_account_info(account, AccountInfo::default());
+        let slots: Vec<U256> = (0..8).map(U256::from).collect();
+        let writes: Vec<_> = slots.iter().map(|slot| (account, *slot, U256::from(1))).collect();
+        cache.inject_storage_batch(&writes);
+        slots.iter().for_each(|slot| {
+            cache.insert_storage_slot(account, *slot, U256::from(2)).unwrap();
+        });
+
+        let sharded = checked_snapshot(&mut cache, account, &slots);
+        assert!(matches!(sharded.base.storage[&account], SlotMap::Sharded(_)));
+        assert!(matches!(sharded.overlay_storage[&account], SlotMap::Sharded(_)));
+
+        cache.set_storage_sharding(StorageSharding::Disabled);
+        let flat = checked_snapshot(&mut cache, account, &slots);
+        assert!(matches!(flat.base.storage[&account], SlotMap::Flat(_)));
+        assert!(matches!(flat.overlay_storage[&account], SlotMap::Flat(_)));
+        assert!(matches!(sharded.base.storage[&account], SlotMap::Sharded(_)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
