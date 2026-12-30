@@ -217,11 +217,13 @@ pub use revm;
 pub use revm2 as revm;
 
 #[cfg(all(test, feature = "alloy1"))]
+#[allow(clippy::single_component_path_imports)]
 pub(crate) use alloy_json_rpc;
 #[cfg(all(test, feature = "alloy2"))]
 pub(crate) use alloy2_json_rpc as alloy_json_rpc;
 
 #[cfg(all(test, feature = "alloy1"))]
+#[allow(clippy::single_component_path_imports)]
 pub(crate) use alloy_transport;
 #[cfg(all(test, feature = "alloy2"))]
 pub(crate) use alloy2_transport as alloy_transport;

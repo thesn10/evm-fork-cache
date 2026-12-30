@@ -87,9 +87,10 @@ pub struct EvmSnapshot {
     /// Layer-1 accounts that are present to the EVM (`NotExisting` excluded).
     /// Shadows [`BaseState::accounts`] on a read.
     pub(crate) overlay_accounts: HashMap<Address, AccountInfo>,
-    /// Layer-1 storage delta, per account. A cleared account (revm
-    /// `StorageCleared` / `NotExisting`) ALWAYS has an entry here (possibly empty)
-    /// so the cleared rule is decided without consulting the base. Maps whose
+    /// Layer-1 storage delta, per account: only slots the base lacks or holds with
+    /// another value, and no entry when there are none. A cleared account (revm
+    /// `StorageCleared` / `NotExisting`) ALWAYS has an entry here with all its
+    /// slots (possibly none), so the cleared rule is decided without consulting the base. Maps whose
     /// content did not change since the previous snapshot are `Arc`-shared with it.
     pub(crate) overlay_storage: HashMap<Address, SlotMap>,
     /// Bytecode introduced by layer 1 (checked before [`BaseState::code_by_hash`]).

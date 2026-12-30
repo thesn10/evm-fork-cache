@@ -2,17 +2,21 @@
 //!
 //! Small accounts keep one flat `Arc<HashMap>`. An account above
 //! [`SHARD_THRESHOLD`] slots (a singleton such as the Uniswap V4 `PoolManager`)
-//! is split into [`SHARDS`] independently shared maps keyed by the low bits of
-//! the slot, so a snapshot that changes a few slots copies only the shards they
-//! fall into instead of the whole account.
+//! is split into independently shared maps keyed by the low bits of the slot, so
+//! a snapshot that changes a few slots copies only the shards they fall into
+//! instead of the whole account. The shard count is a power of two that grows
+//! with the account, keeping about [`SHARD_SLOTS`] slots per shard at most.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use alloy_primitives::U256;
 
+/// Fewest shards of a sharded map.
 const SHARDS: usize = 1024;
 const SHARD_THRESHOLD: usize = 8192;
+/// Most slots per shard, on average.
+const SHARD_SLOTS: usize = 64;
 
 type Shard = Arc<HashMap<U256, U256>>;
 
@@ -31,15 +35,35 @@ pub(crate) enum SlotMap {
     Sharded(Arc<Sharded>),
 }
 
-fn shard_of(slot: &U256) -> usize {
-    slot.as_limbs()[0] as usize & (SHARDS - 1)
+/// Index of the shard holding `slot`; `shards` is a power of two.
+fn shard_of(slot: &U256, shards: usize) -> usize {
+    slot.as_limbs()[0] as usize & (shards - 1)
+}
+
+/// Shard count for a new map of `len` slots; one shard means flat.
+fn shards_for(len: usize) -> usize {
+    if len < SHARD_THRESHOLD {
+        return 1;
+    }
+    len.div_ceil(SHARD_SLOTS).next_power_of_two().max(SHARDS)
+}
+
+/// Shard count after a map of `current` shards changed to `len` slots: grows at
+/// once, shrinks only when twice the slots would fit too.
+fn next_shards(current: usize, len: usize) -> usize {
+    let needed = shards_for(len);
+    if needed >= current {
+        needed
+    } else {
+        shards_for(len * 2).min(current)
+    }
 }
 
 impl SlotMap {
     pub(crate) fn get(&self, slot: &U256) -> Option<&U256> {
         match self {
             SlotMap::Flat(map) => map.get(slot),
-            SlotMap::Sharded(sharded) => sharded.shards[shard_of(slot)].get(slot),
+            SlotMap::Sharded(sharded) => sharded.shards[shard_of(slot, sharded.shards.len())].get(slot),
         }
     }
 
@@ -47,6 +71,13 @@ impl SlotMap {
         match self {
             SlotMap::Flat(map) => map.len(),
             SlotMap::Sharded(sharded) => sharded.len,
+        }
+    }
+
+    fn shard_count(&self) -> usize {
+        match self {
+            SlotMap::Flat(_) => 1,
+            SlotMap::Sharded(sharded) => sharded.shards.len(),
         }
     }
 
@@ -97,15 +128,23 @@ impl SlotMap {
         len: usize,
         entries: impl Iterator<Item = (&'a U256, &'a U256)>,
     ) -> SlotMap {
-        if len < SHARD_THRESHOLD {
+        Self::build(shards_for(len), len, entries)
+    }
+
+    fn build<'a>(
+        count: usize,
+        len: usize,
+        entries: impl Iterator<Item = (&'a U256, &'a U256)>,
+    ) -> SlotMap {
+        if count == 1 {
             return SlotMap::Flat(Arc::new(entries.map(|(k, v)| (*k, *v)).collect()));
         }
 
-        let mut shards: Vec<HashMap<U256, U256>> = (0..SHARDS)
-            .map(|_| HashMap::with_capacity(len / SHARDS + 1))
+        let mut shards: Vec<HashMap<U256, U256>> = (0..count)
+            .map(|_| HashMap::with_capacity(len / count + 1))
             .collect();
         entries.for_each(|(k, v)| {
-            shards[shard_of(k)].insert(*k, *v);
+            shards[shard_of(k, count)].insert(*k, *v);
         });
 
         SlotMap::Sharded(Arc::new(Sharded {
@@ -120,8 +159,13 @@ impl SlotMap {
     where
         I: Iterator<Item = (&'a U256, &'a U256)> + Clone,
     {
+        let Some(prev) = prev else {
+            return SlotMap::from_entries(len, entries);
+        };
+
+        let count = next_shards(prev.shard_count(), len);
         match prev {
-            Some(SlotMap::Flat(prev_map)) if len < SHARD_THRESHOLD => {
+            SlotMap::Flat(prev_map) if count == 1 => {
                 let unchanged = prev_map.len() == len
                     && entries
                         .clone()
@@ -129,13 +173,13 @@ impl SlotMap {
                 if unchanged {
                     SlotMap::Flat(Arc::clone(prev_map))
                 } else {
-                    SlotMap::from_entries(len, entries)
+                    SlotMap::build(count, len, entries)
                 }
             }
-            Some(SlotMap::Sharded(prev_sharded)) if len >= SHARD_THRESHOLD => {
+            SlotMap::Sharded(prev_sharded) if count == prev_sharded.shards.len() => {
                 Self::refresh_sharded(prev_sharded, len, entries)
             }
-            _ => SlotMap::from_entries(len, entries),
+            _ => SlotMap::build(count, len, entries),
         }
     }
 
@@ -143,10 +187,11 @@ impl SlotMap {
     where
         I: Iterator<Item = (&'a U256, &'a U256)> + Clone,
     {
-        let mut counts = vec![0usize; SHARDS];
-        let mut changed = vec![false; SHARDS];
+        let shard_count = prev.shards.len();
+        let mut counts = vec![0usize; shard_count];
+        let mut changed = vec![false; shard_count];
         entries.clone().for_each(|(slot, value)| {
-            let shard = shard_of(slot);
+            let shard = shard_of(slot, shard_count);
             counts[shard] += 1;
             changed[shard] |= prev.shards[shard].get(slot) != Some(value);
         });
@@ -162,7 +207,7 @@ impl SlotMap {
             .map(|(changed, count)| changed.then(|| HashMap::with_capacity(*count)))
             .collect();
         entries.for_each(|(slot, value)| {
-            if let Some(shard) = &mut rebuilt[shard_of(slot)] {
+            if let Some(shard) = &mut rebuilt[shard_of(slot, shard_count)] {
                 shard.insert(*slot, *value);
             }
         });
@@ -176,36 +221,41 @@ impl SlotMap {
         SlotMap::Sharded(Arc::new(Sharded { shards, len }))
     }
 
-    /// `self` with `updates` applied, copying only the shards they touch.
-    /// `None` for a flat map, which the caller rebuilds with [`refreshed`](Self::refreshed).
-    pub(crate) fn patched(&self, updates: &[SlotUpdate]) -> Option<SlotMap> {
-        let SlotMap::Sharded(prev) = self else {
-            return None;
-        };
+    /// `self` with `updates` applied, copying only the shards they change.
+    pub(crate) fn patched(&self, updates: &[SlotUpdate]) -> SlotMap {
+        let changes: Vec<&SlotUpdate> = updates
+            .iter()
+            .filter(|(slot, value)| self.get(slot) != value.as_ref())
+            .collect();
+        if changes.is_empty() {
+            return self.clone();
+        }
 
-        let mut shards = prev.shards.clone();
-        let mut len = prev.len;
-        let mut touched: HashMap<usize, HashMap<U256, U256>> = HashMap::new();
-        for (slot, value) in updates {
-            let index = shard_of(slot);
-            let shard = touched
-                .entry(index)
-                .or_insert_with(|| (*prev.shards[index]).clone());
-            len = match (shard.get(slot).is_some(), value) {
-                (false, Some(_)) => len + 1,
-                (true, None) => len - 1,
-                _ => len,
-            };
-            match value {
+        let mut shards = match self {
+            SlotMap::Flat(map) => vec![Arc::clone(map)],
+            SlotMap::Sharded(sharded) => sharded.shards.clone(),
+        };
+        let count = shards.len();
+        let mut len = self.len();
+        for (slot, value) in changes {
+            // `self` still holds every shard, so the first write copies it.
+            let shard = Arc::make_mut(&mut shards[shard_of(slot, count)]);
+            let previous = match value {
                 Some(value) => shard.insert(*slot, *value),
                 None => shard.remove(slot),
             };
+            len = len + usize::from(value.is_some()) - usize::from(previous.is_some());
         }
-        touched
-            .into_iter()
-            .for_each(|(index, shard)| shards[index] = Arc::new(shard));
 
-        (len >= SHARD_THRESHOLD).then(|| SlotMap::Sharded(Arc::new(Sharded { shards, len })))
+        let next = next_shards(count, len);
+        if next != count {
+            return Self::build(next, len, shards.iter().flat_map(|shard| shard.iter()));
+        }
+
+        match self {
+            SlotMap::Flat(_) => SlotMap::Flat(shards.swap_remove(0)),
+            SlotMap::Sharded(_) => SlotMap::Sharded(Arc::new(Sharded { shards, len })),
+        }
     }
 }
 
@@ -266,7 +316,7 @@ mod tests {
             (slot(50_000), Some(U256::from(1))),
             (slot(60_000), None),
         ];
-        let patched = first.patched(&updates).expect("sharded");
+        let patched = first.patched(&updates);
 
         let mut edited = map.clone();
         edited.insert(slot(7), U256::MAX);
@@ -276,5 +326,63 @@ mod tests {
 
         assert!(patched.same_entries(&refreshed));
         assert!(first.shared_shards(&patched) >= SHARDS - 4);
+    }
+
+    #[test]
+    fn patched_flat_map_leaves_the_original_and_shares_on_no_change() {
+        let map = big_map(10);
+        let first = SlotMap::from_entries(map.len(), map.iter());
+
+        let same = first.patched(&[(slot(3), Some(U256::from(3))), (slot(99), None)]);
+        assert!(first.ptr_eq(&same));
+
+        let next = first.patched(&[(slot(3), Some(U256::MAX)), (slot(4), None)]);
+        assert_eq!(next.len(), 9);
+        assert_eq!(next.get(&slot(3)), Some(&U256::MAX));
+        assert_eq!(next.get(&slot(4)), None);
+        assert!(first.same_entries(&SlotMap::from_entries(map.len(), map.iter())));
+    }
+
+    #[test]
+    fn shard_count_grows_with_the_account_and_shrinks_with_a_gap() {
+        assert_eq!(shards_for(SHARD_THRESHOLD - 1), 1);
+        assert_eq!(shards_for(SHARD_THRESHOLD), SHARDS);
+        assert_eq!(shards_for(SHARDS * SHARD_SLOTS), SHARDS);
+        assert_eq!(shards_for(SHARDS * SHARD_SLOTS + 1), 2 * SHARDS);
+        assert_eq!(shards_for(1_700_000), 32_768);
+
+        assert_eq!(next_shards(SHARDS, SHARD_THRESHOLD - 1), SHARDS);
+        assert_eq!(next_shards(SHARDS, SHARD_THRESHOLD / 2 - 1), 1);
+        assert_eq!(next_shards(2 * SHARDS, SHARDS * SHARD_SLOTS), 2 * SHARDS);
+        assert_eq!(next_shards(2 * SHARDS, SHARDS * SHARD_SLOTS / 2), SHARDS);
+    }
+
+    #[test]
+    fn growing_past_a_shard_boundary_keeps_content_and_the_old_map() {
+        let limit = (SHARDS * SHARD_SLOTS) as u64;
+        let map = big_map(limit);
+        let first = SlotMap::from_entries(map.len(), map.iter());
+        assert_eq!(first.shard_count(), SHARDS);
+
+        let added: Vec<SlotUpdate> = (limit..limit + 10)
+            .map(|i| (slot(i), Some(U256::from(i))))
+            .collect();
+        let grown_map = big_map(limit + 10);
+        let expected = SlotMap::from_entries(grown_map.len(), grown_map.iter());
+        let patched = first.patched(&added);
+        let refreshed = SlotMap::refreshed(Some(&first), grown_map.len(), grown_map.iter());
+        [&patched, &refreshed].into_iter().for_each(|grown| {
+            assert_eq!(grown.shard_count(), 2 * SHARDS);
+            assert!(grown.same_entries(&expected));
+        });
+
+        assert!(first.same_entries(&SlotMap::from_entries(map.len(), map.iter())));
+        assert_eq!(first.get(&slot(limit)), None);
+
+        // Back below the boundary the count stays, so untouched shards are shared.
+        let removed: Vec<SlotUpdate> = added.iter().map(|(slot, _)| (*slot, None)).collect();
+        let shrunk = patched.patched(&removed);
+        assert!(shrunk.same_entries(&first));
+        assert!(patched.shared_shards(&shrunk) >= 2 * SHARDS - 10);
     }
 }
