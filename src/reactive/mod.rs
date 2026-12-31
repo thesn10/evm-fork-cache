@@ -13355,8 +13355,8 @@ type ConnectFuture<N> = BoxFuture<'static, Result<StagedStream<N>, SubscriberErr
 struct StagedStream<N: Network> {
     source: SubscriberStreamSource,
     stream: BoxStream<'static, SubscriberEvent<N>>,
-    /// Fetched historical window, delivered at switchover.
-    backfill: Option<SubscriberEvent<N>>,
+    /// Fetched historical window and its first block, delivered at switchover.
+    backfill: Option<(u64, SubscriberEvent<N>)>,
     /// Highest block known before a log source subscribed.
     since: Option<u64>,
 }
@@ -16662,9 +16662,9 @@ where
     /// the caller's pending control future alive. When control wins, the
     /// in-progress subscriber poll is cancelled at a documented safe boundary:
     /// queued records are removed only when a complete batch is returned,
-    /// successful backfill steps are committed before the next await, provider
-    /// streams created but not installed are dropped, and installed streams
-    /// remain owned by the subscriber for the next call.
+    /// successful backfill steps are committed before the next await, and
+    /// connected, staged and in-flight streams remain owned by the subscriber for
+    /// the next call.
     ///
     /// The control future is polled first. Therefore a ready shutdown/removal
     /// command cannot starve behind a continuously ready subscriber queue.
@@ -16809,6 +16809,8 @@ where
         let missing: Vec<SubscriberStreamSource> = desired
             .iter()
             .filter(|source| !self.is_live(source) && !self.is_staged(source))
+            // A second subscribe would share its id, and dropping either unsubscribes both
+            .filter(|source| !self.is_reconnecting(source))
             .cloned()
             .collect();
         self.discard_stale_connect(&missing).await;
@@ -16910,17 +16912,18 @@ where
         desired: &[SubscriberStreamSource],
     ) -> Result<(), SubscriberError> {
         for index in 0..self.staged.len() {
-            if self.staged[index].backfill.is_some() {
-                continue;
-            }
             let source = self.staged[index].source.clone();
             let Some(from_block) = self.backfill_from(&source, desired) else {
                 continue;
             };
+            let cached = self.staged[index].backfill.as_ref();
+            if cached.is_some_and(|(start, _)| *start <= from_block) {
+                continue;
+            }
             let event = self
                 .backfill_source_window(&source, from_block, SubscriberRpcCause::ReconnectBackfill)
                 .await?;
-            self.staged[index].backfill = event;
+            self.staged[index].backfill = event.map(|event| (from_block, event));
         }
         Ok(())
     }
@@ -16946,7 +16949,7 @@ where
         for (anchor, mut staged) in staged {
             let window = staged.backfill.take();
             self.activate(staged, anchor);
-            if let Some(event) = window {
+            if let Some((_, event)) = window {
                 self.deliver_backfill(event, excluded);
             }
         }
@@ -17039,6 +17042,12 @@ where
 
     fn is_live(&self, source: &SubscriberStreamSource) -> bool {
         matches!(&self.state, AlloySubscriberState::Active(streams) if streams.contains_source(source))
+    }
+
+    fn is_reconnecting(&self, source: &SubscriberStreamSource) -> bool {
+        self.pending_flashblock_reconnect_sources
+            .iter()
+            .any(|pending| pending.same_key(source))
     }
 
     fn is_staged(&self, source: &SubscriberStreamSource) -> bool {
@@ -25137,6 +25146,28 @@ mod subscriber_helper_tests {
             subscriber.backfill_from(&source(1, &[2]), &desired),
             Some(10)
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "reactive-ws")]
+    async fn reconcile_leaves_reconnecting_flashblocks_to_their_reconnect() {
+        let provider = ProviderBuilder::new().connect_mocked_client(Asserter::new());
+        let mut subscriber = AlloySubscriber::<_, Ethereum>::new(
+            provider,
+            SubscriberMode::PubSub,
+            SubscriberConfig::default(),
+        );
+        let source = SubscriberStreamSource::OpPendingFlashblocks;
+        subscriber
+            .pending_flashblock_reconnect_sources
+            .push(source.clone());
+
+        subscriber
+            .stage_missing_sources(&[source])
+            .await
+            .expect("nothing to connect");
+
+        assert!(subscriber.staged.is_empty());
     }
 
     // A log interest matching `rpc_log` (address 0x42, topic0 0x01).

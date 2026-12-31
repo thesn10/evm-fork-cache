@@ -88,7 +88,7 @@ impl Node {
     }
 
     /// `fromBlock` of every `eth_getLogs` received so far.
-    fn from_blocks(&self) -> Vec<u64> {
+    fn window_starts(&self) -> Vec<u64> {
         self.state()
             .calls
             .iter()
@@ -446,14 +446,14 @@ async fn only_a_grown_filter_catches_up_and_from_the_one_it_replaces() {
         .add_interest_owner(owner("fresh"), &interest(3, 3))
         .unwrap();
     assert!(poll(&mut subscriber).await.is_none());
-    assert_eq!(node.from_blocks(), [] as [u64; 0]);
+    assert_eq!(node.window_starts(), [] as [u64; 0]);
 
     subscriber
         .add_interest_owner(owner("busy2"), &interest(4, 1))
         .unwrap();
     poll(&mut subscriber).await;
-    assert_eq!(node.from_blocks()[0], 999);
-    assert!(node.from_blocks().iter().all(|from| *from == 999));
+    assert_eq!(node.window_starts()[0], 999);
+    assert!(node.window_starts().iter().all(|from| *from == 999));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -466,15 +466,15 @@ async fn an_empty_window_still_moves_the_anchor() {
         .add_interest_owner(owner("o2"), &interest(2, 1))
         .unwrap();
     assert!(poll(&mut subscriber).await.is_none());
-    let first = node.from_blocks().len();
+    let first = node.window_starts().len();
     node.state().head = 1010;
     subscriber
         .add_interest_owner(owner("o3"), &interest(3, 1))
         .unwrap();
     assert!(poll(&mut subscriber).await.is_none());
 
-    assert_eq!(node.from_blocks()[0], 990);
-    assert_eq!(node.from_blocks()[first], 1000);
+    assert_eq!(node.window_starts()[0], 990);
+    assert_eq!(node.window_starts()[first], 1000);
 }
 
 /// Overflow a two-slot channel with blocks 991..=1010, all of them also on the node.

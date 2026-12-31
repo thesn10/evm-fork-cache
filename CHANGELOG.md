@@ -12,6 +12,12 @@ surface freezes at 1.0.
 
 ## [Unreleased]
 
+- Fix `AlloySubscriber` pubsub lifecycle: retired and cancelled subscriptions are
+  unsubscribed at the node, stream replacement is atomic, a changed filter
+  catches up only from the sources it replaces, and a cancelled or failed gap
+  recovery is made up. Use one WebSocket client per subscriber. A subscriber
+  whose log filters have no known block now reads `eth_blockNumber` once before
+  subscribing.
 - Add `AlloySubscriber::reconcile_interest_owners_with_options` and
   `SubscriberOwnerReconcileOptions`: a caller can skip the check of `through`
   before the logs, and remember confirmed start blocks until a reorg or
