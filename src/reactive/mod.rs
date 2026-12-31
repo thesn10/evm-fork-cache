@@ -13262,8 +13262,9 @@ pub struct AlloySubscriber<P, N: Network = Ethereum> {
     /// Connected replacements that take over once every historical window is
     /// fetched. A failed or cancelled reconcile keeps them for its retry.
     staged: Vec<StagedStream<N>>,
-    /// Log sources that ended and are uncovered from a block on. They count as
-    /// predecessors of their replacements until those took over.
+    /// Log sources that ended or lost notifications and are uncovered from a
+    /// block on. Recorded before the fetch that pays them off; ended ones count
+    /// as predecessors of their replacements until those took over.
     owed_backfills: Vec<OwedBackfill>,
     /// Log connect still in flight after its caller was cancelled.
     connecting: Option<ConnectingStream<N>>,
@@ -13365,6 +13366,8 @@ struct StagedStream<N: Network> {
 struct OwedBackfill {
     source: SubscriberStreamSource,
     from_block: u64,
+    /// What lost the window, for request attribution.
+    cause: SubscriberRpcCause,
 }
 
 struct OwnedSubscriberInterests<N: Network = Ethereum> {
@@ -16620,13 +16623,13 @@ where
             return fetch.await;
         }
         let mut fetch = Box::pin(fetch);
-        loop {
+        let result = loop {
             let event = {
                 let live = Box::pin(self.next_event());
                 match select(fetch, live).await {
                     Either::Left((result, pending_live)) => {
                         drop(pending_live);
-                        return result;
+                        break result;
                     }
                     Either::Right((event, pending_fetch)) => {
                         fetch = pending_fetch;
@@ -16642,7 +16645,14 @@ where
             self.buffer_reconcile_event_for_owners(&event, target_epochs);
             self.enqueue_event_excluding_owners(event, target_epochs);
             self.check_resource_error()?;
+        };
+
+        // The dropped live poll may have been reconnecting or healing a gap
+        if result.is_ok() {
+            self.ensure_streams_excluding(target_epochs).await?;
+            self.check_resource_error()?;
         }
+        result
     }
 
     /// Poll one driver control future with priority over the next scoped batch.
@@ -16752,6 +16762,14 @@ where
     /// were after a failed or cancelled pass. Retired sources are unsubscribed
     /// at the node.
     async fn ensure_streams(&mut self) -> Result<(), SubscriberError> {
+        self.ensure_streams_excluding(&HashSet::new()).await
+    }
+
+    /// [`Self::ensure_streams`] while `excluded` owners collect their own records.
+    async fn ensure_streams_excluding(
+        &mut self,
+        excluded: &HashSet<SubscriberOwnerEpoch>,
+    ) -> Result<(), SubscriberError> {
         if !self.sources_dirty && self.owed_backfills.is_empty() {
             return Ok(());
         }
@@ -16777,9 +16795,9 @@ where
         });
 
         self.stage_missing_sources(&desired).await?;
-        self.backfill_owed_live_sources(&desired).await?;
+        self.backfill_owed_live_sources(&desired, excluded).await?;
         self.backfill_staged_sources(&desired).await?;
-        self.activate_staged(&desired);
+        self.activate_staged(&desired, excluded);
         Ok(())
     }
 
@@ -16854,6 +16872,7 @@ where
     async fn backfill_owed_live_sources(
         &mut self,
         desired: &[SubscriberStreamSource],
+        excluded: &HashSet<SubscriberOwnerEpoch>,
     ) -> Result<(), SubscriberError> {
         while let Some(owed) = self
             .owed_backfills
@@ -16870,14 +16889,13 @@ where
                 .and_then(|id| self.covered(id))
                 .unwrap_or(owed.from_block);
             let event = self
-                .backfill_source_window(
-                    &owed.source,
-                    from_block,
-                    SubscriberRpcCause::ReconnectBackfill,
-                )
+                .backfill_source_window(&owed.source, from_block, owed.cause)
                 .await?;
+            if owed.cause == SubscriberRpcCause::GapBackfill {
+                self.gap_counters.record_log_gap_healed();
+            }
             match event {
-                Some(event) => self.enqueue_event(event),
+                Some(event) => self.deliver_backfill(event, excluded),
                 None => self.settle_backfill(owed.source.log_id()),
             }
         }
@@ -16908,7 +16926,11 @@ where
     }
 
     /// Replace the retired sources with the staged ones. Must not await.
-    fn activate_staged(&mut self, desired: &[SubscriberStreamSource]) {
+    fn activate_staged(
+        &mut self,
+        desired: &[SubscriberStreamSource],
+        excluded: &HashSet<SubscriberOwnerEpoch>,
+    ) {
         // Anchors come from the predecessors, so read them before retiring those
         let staged: Vec<(Option<u64>, StagedStream<N>)> = std::mem::take(&mut self.staged)
             .into_iter()
@@ -16921,8 +16943,12 @@ where
             streams.retain_sources(desired);
         }
         self.owed_backfills.clear();
-        for (anchor, staged) in staged {
+        for (anchor, mut staged) in staged {
+            let window = staged.backfill.take();
             self.activate(staged, anchor);
+            if let Some(event) = window {
+                self.deliver_backfill(event, excluded);
+            }
         }
         if matches!(&self.state, AlloySubscriberState::Active(streams) if streams.is_empty()) {
             self.state = AlloySubscriberState::Empty;
@@ -16933,15 +16959,21 @@ where
         self.retire_unreferenced_filters();
     }
 
-    /// Make one staged source live, covered up to `anchor` or its delivered window.
+    /// Make one staged source live, covered up to `anchor`.
     fn activate(&mut self, staged: StagedStream<N>, anchor: Option<u64>) {
         if let (Some(id), Some(anchor)) = (staged.source.log_id(), anchor) {
             self.last_seen_log_blocks.insert(id, anchor);
         }
         self.install_source_stream(staged.source, staged.stream);
-        if let Some(event) = staged.backfill {
-            self.enqueue_event(event);
-        }
+    }
+
+    fn deliver_backfill(
+        &mut self,
+        event: SubscriberEvent<N>,
+        excluded: &HashSet<SubscriberOwnerEpoch>,
+    ) {
+        self.buffer_reconcile_event_for_owners(&event, excluded);
+        self.enqueue_event_excluding_owners(event, excluded);
     }
 
     /// Where a new log source has to catch up from: the lowest block covered by
@@ -16974,7 +17006,7 @@ where
     }
 
     /// Remember that a log source is uncovered, before anything is awaited.
-    fn owe_backfill(&mut self, source: &SubscriberStreamSource) {
+    fn owe_backfill(&mut self, source: &SubscriberStreamSource, cause: SubscriberRpcCause) {
         let Some(from_block) = source.log_id().and_then(|id| self.covered(id)) else {
             return;
         };
@@ -16982,6 +17014,7 @@ where
         self.owed_backfills.push(OwedBackfill {
             source: source.clone(),
             from_block,
+            cause,
         });
     }
 
@@ -17840,7 +17873,7 @@ where
                         self.invalidate_flashblock_generation();
                         return Ok(Some(SubscriberEvent::FlashblockInvalidated));
                     }
-                    self.owe_backfill(&source);
+                    self.owe_backfill(&source, SubscriberRpcCause::ReconnectBackfill);
                     self.sources_dirty = true;
                     self.bump_stream_revision();
                     if let Some(backfill_event) = self.reconnect_source_stream(source).await? {
@@ -19574,8 +19607,7 @@ where
             .iter()
             .position(|staged| staged.source.same_source(&source))
         {
-            let mut staged = self.staged.remove(index);
-            staged.backfill = None;
+            let staged = self.staged.remove(index);
             let anchor = id.and_then(|id| self.covered(id)).or(staged.since);
             self.activate(staged, anchor);
         }
@@ -19623,10 +19655,18 @@ where
                         source.label()
                     )));
                 }
-                let from_block = self.last_seen_log_blocks[id];
+                // A cancelled or failed fetch leaves both for `ensure_streams`
+                self.owe_backfill(source, SubscriberRpcCause::GapBackfill);
+                let was_dirty = self.sources_dirty;
+                self.sources_dirty = true;
+                let from_block = self.covered(*id).expect("anchor checked above");
                 let event = self
                     .backfill_source_window(source, from_block, SubscriberRpcCause::GapBackfill)
                     .await?;
+                self.sources_dirty = was_dirty;
+                if event.is_none() {
+                    self.settle_backfill(Some(*id));
+                }
                 self.gap_counters.record_log_gap_healed();
                 Ok(event)
             }

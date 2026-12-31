@@ -476,3 +476,59 @@ async fn an_empty_window_still_moves_the_anchor() {
     assert_eq!(node.from_blocks()[0], 990);
     assert_eq!(node.from_blocks()[first], 1000);
 }
+
+/// Overflow a two-slot channel with blocks 991..=1010, all of them also on the node.
+async fn overflow<P>(node: &Node, subscriber: &mut Subscriber<P>)
+where
+    P: Provider<Ethereum> + Send + Sync,
+{
+    delivered_at(node, subscriber, 990).await;
+    let subscription = node.subscription_for(1);
+    node.state().head = 1010;
+    node.state().history = (991..=1010).map(|block| wire_log(1, block)).collect();
+    for block in 991..=1010 {
+        node.push(&subscription, 1, block);
+    }
+    settle().await;
+}
+
+/// Every block delivered until the subscriber goes quiet.
+async fn drain<P>(subscriber: &mut Subscriber<P>) -> Vec<u64>
+where
+    P: Provider<Ethereum> + Send + Sync,
+{
+    let mut blocks = Vec::new();
+    while let Some(batch) = poll(subscriber).await {
+        blocks.extend(batch.unwrap());
+    }
+    blocks.sort_unstable();
+    blocks
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_gap_recovery_is_made_up() {
+    for fails in [false, true] {
+        let node = Node::start().await;
+        let config = SubscriberConfig {
+            log_channel_size: Some(2),
+            ..SubscriberConfig::default()
+        };
+        let mut subscriber = subscriber(provider(&node).await, config);
+        overflow(&node, &mut subscriber).await;
+
+        node.state().fail_logs = fails;
+        if !fails {
+            node.state().logs_delay = Duration::from_millis(600);
+        }
+        let interrupted = poll(&mut subscriber).await;
+        assert_eq!(interrupted.is_some_and(|result| result.is_err()), fails);
+        node.state().fail_logs = false;
+        node.state().logs_delay = Duration::ZERO;
+
+        assert_eq!(
+            drain(&mut subscriber).await,
+            (991..=1010).collect::<Vec<_>>()
+        );
+        assert_eq!(subscriber.stream_gap_stats().log_gaps_healed(), 1);
+    }
+}
