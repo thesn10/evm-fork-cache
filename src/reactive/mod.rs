@@ -46,7 +46,7 @@ pub use alloy_transport_balancer::EndpointId;
 use bincode::Options;
 use futures::{StreamExt, stream};
 use futures::{
-    future::{Either, poll_fn, select},
+    future::{BoxFuture, Either, poll_fn, select},
     stream::{BoxStream, FuturesUnordered},
 };
 #[cfg(feature = "reactive-ws")]
@@ -13187,6 +13187,10 @@ type FlashblockReconnectFuture<N> = Pin<
 ///
 /// With no registered interests, [`EventSubscriber::next_batch`] returns
 /// `Ok(None)`.
+///
+/// Give each subscriber its own WebSocket client. `alloy-pubsub` shares one
+/// subscription between identical requests on a client, so unsubscribing it
+/// here would also close another subscriber's identical stream.
 pub struct AlloySubscriber<P, N: Network = Ethereum> {
     provider: P,
     #[cfg(feature = "ingress-timing")]
@@ -13242,6 +13246,8 @@ pub struct AlloySubscriber<P, N: Network = Ethereum> {
     /// cancelled reconcile keeps the live stream and retries only the missing
     /// historical window.
     pending_source_backfills: VecDeque<SubscriberStreamSource>,
+    /// Log connect still in flight after its caller was cancelled.
+    connecting: Option<ConnectingStream<N>>,
     /// Set when interest bookkeeping changed since the last successful stream
     /// reconcile, so steady-state polling skips the desired-vs-live diff.
     sources_dirty: bool,
@@ -13315,6 +13321,12 @@ pub struct AlloySubscriber<P, N: Network = Ethereum> {
     consecutive_flashblock_poll_failures: usize,
     flashblock_rpc_request_times: VecDeque<Instant>,
     _network: PhantomData<N>,
+}
+
+/// A log subscribe request that outlives the poll that issued it.
+struct ConnectingStream<N: Network> {
+    source: SubscriberStreamSource,
+    stream: BoxFuture<'static, Result<BoxStream<'static, SubscriberEvent<N>>, SubscriberError>>,
 }
 
 struct OwnedSubscriberInterests<N: Network = Ethereum> {
@@ -13499,6 +13511,7 @@ impl<P, N: Network> AlloySubscriber<P, N> {
             next_log_source_id: 0,
             pending_backfills: VecDeque::new(),
             pending_source_backfills: VecDeque::new(),
+            connecting: None,
             sources_dirty: true,
             stream_revision: 0,
             state: AlloySubscriberState::Uninitialized,
@@ -14599,8 +14612,8 @@ impl<P, N: Network> AlloySubscriber<P, N> {
     /// The owner's queued backfills are dropped, and source-id/anchor
     /// bookkeeping for filters no other owner references is retired. Live
     /// streams for retired filters are torn down on the next
-    /// [`EventSubscriber::next_batch`] call (dropping an Alloy subscription
-    /// unsubscribes provider-side); events already in flight from them stop
+    /// [`EventSubscriber::next_batch`] call, which also unsubscribes them at
+    /// the node; events already in flight from them stop
     /// matching the merged interest set and are discarded.
     pub fn remove_interest_owner(&mut self, owner: &HandlerId) -> Option<Vec<ReactiveInterest<N>>> {
         let index = self
@@ -15398,6 +15411,18 @@ impl SubscriberStreamSource {
             #[cfg(feature = "raw-flashblocks-json")]
             (Self::ExternalFlashblockUpdates, Self::ExternalFlashblockUpdates) => true,
             _ => false,
+        }
+    }
+
+    /// Same desired stream and, for logs, the same source id.
+    fn same_source(&self, other: &Self) -> bool {
+        self.same_key(other) && self.log_id() == other.log_id()
+    }
+
+    fn log_id(&self) -> Option<usize> {
+        match self {
+            Self::PubSubLog { id, .. } => Some(*id),
+            _ => None,
         }
     }
 
@@ -16658,8 +16683,8 @@ where
     /// Runs incrementally: the desired-vs-live diff only happens when interest
     /// bookkeeping changed since the last successful pass (`sources_dirty`), so
     /// steady-state polling costs nothing here. Missing sources are connected,
-    /// sources for retired filters are dropped (dropping an Alloy subscription
-    /// unsubscribes provider-side), and unrelated live streams — with their
+    /// sources for retired filters are dropped and unsubscribed at the node,
+    /// and unrelated live streams — with their
     /// delivery and anchor state — are left untouched.
     ///
     /// A newly connected log source whose filter already has a delivery anchor
@@ -16676,6 +16701,7 @@ where
         // the empty desired topology as clean so a deliberately empty staged
         // epoch can reconcile and activate instead of remaining dirty forever.
         if matches!(self.state, AlloySubscriberState::Uninitialized) && self.interests.is_empty() {
+            self.discard_stale_connect(&[]).await;
             self.bump_stream_revision();
             self.sources_dirty = false;
             return Ok(());
@@ -16690,6 +16716,7 @@ where
                 .collect(),
             AlloySubscriberState::Uninitialized | AlloySubscriberState::Empty => desired.clone(),
         };
+        self.discard_stale_connect(&missing).await;
 
         for source in missing {
             let stream = match self.connect_source_stream(source.clone()).await {
@@ -17136,45 +17163,91 @@ where
         }
     }
 
+    /// Wait out an abandoned connect unless `wanted` still needs it, so its subscription is released.
+    async fn discard_stale_connect(&mut self, wanted: &[SubscriberStreamSource]) {
+        let Some(pending) = &mut self.connecting else {
+            return;
+        };
+        if wanted
+            .iter()
+            .any(|source| source.same_source(&pending.source))
+        {
+            return;
+        }
+        let abandoned = (&mut pending.stream).await;
+        self.connecting = None;
+        drop(abandoned);
+    }
+
+    /// Connect one log source, resuming the request a cancelled caller left in flight.
     async fn connect_pubsub_log_stream(
         &mut self,
         id: usize,
         filter: Filter,
     ) -> Result<BoxStream<'static, SubscriberEvent<N>>, SubscriberError> {
+        let source = SubscriberStreamSource::PubSubLog { id, filter };
+        self.discard_stale_connect(std::slice::from_ref(&source))
+            .await;
+        if self.connecting.is_none() {
+            self.connecting = Some(ConnectingStream {
+                stream: self.pubsub_log_connect(source.clone())?,
+                source,
+            });
+        }
+        let pending = self.connecting.as_mut().expect("connect was just stored");
+        let stream = (&mut pending.stream).await;
+        self.connecting = None;
+        stream
+    }
+
+    fn pubsub_log_connect(
+        &self,
+        source: SubscriberStreamSource,
+    ) -> Result<
+        BoxFuture<'static, Result<BoxStream<'static, SubscriberEvent<N>>, SubscriberError>>,
+        SubscriberError,
+    > {
         #[cfg(feature = "reactive-ws")]
         {
-            let source = SubscriberStreamSource::PubSubLog {
-                id,
-                filter: filter.clone(),
+            let SubscriberStreamSource::PubSubLog { id, filter } = source.clone() else {
+                unreachable!("only pubsub log sources connect here");
             };
             self.record_rpc(
                 SubscriberRpcCause::StreamSubscription,
                 SubscriberRpcMethod::EthSubscribe,
             );
-            let subscription = self
-                .provider
-                .subscribe_logs(&filter)
-                .channel_size(self.log_channel_size())
-                .await
-                .map_err(provider_error)?;
-            Ok(gap_observing_stream(
-                subscription,
-                source,
-                Arc::clone(&self.gap_counters),
-                #[cfg(feature = "ingress-timing")]
-                self.transport_receipts.clone(),
-                move |log, #[cfg(feature = "ingress-timing")] timing| SubscriberEvent::Log {
-                    source_id: id,
-                    log,
+            let root = self.provider.root().clone();
+            let channel_size = self.log_channel_size();
+            let gap_counters = Arc::clone(&self.gap_counters);
+            #[cfg(feature = "ingress-timing")]
+            let receipts = self.transport_receipts.clone();
+            Ok(Box::pin(async move {
+                let subscription = root
+                    .subscribe_logs(&filter)
+                    .channel_size(channel_size)
+                    .await
+                    .map_err(provider_error)?;
+                let guard = UnsubscribeOnDrop::new(root, &subscription);
+                let stream = gap_observing_stream(
+                    subscription,
+                    source,
+                    gap_counters,
                     #[cfg(feature = "ingress-timing")]
-                    timing,
-                },
-            ))
+                    receipts,
+                    move |log, #[cfg(feature = "ingress-timing")] timing| SubscriberEvent::Log {
+                        source_id: id,
+                        log,
+                        #[cfg(feature = "ingress-timing")]
+                        timing,
+                    },
+                );
+                Ok(guard.hold(stream))
+            }))
         }
 
         #[cfg(not(feature = "reactive-ws"))]
         {
-            let _ = (id, filter);
+            let _ = source;
             Err(SubscriberError::Unsupported(
                 "AlloySubscriber pubsub mode requires the reactive-ws feature",
             ))
@@ -17203,7 +17276,8 @@ where
                 .channel_size(self.log_channel_size())
                 .await
                 .map_err(provider_error)?;
-            Ok(gap_observing_stream(
+            let guard = UnsubscribeOnDrop::new(self.provider.root().clone(), &subscription);
+            Ok(guard.hold(gap_observing_stream(
                 subscription,
                 source,
                 Arc::clone(&self.gap_counters),
@@ -17216,7 +17290,7 @@ where
                         timing: FlashblockIngressTiming::new(Instant::now()),
                     }
                 },
-            ))
+            )))
         }
 
         #[cfg(not(feature = "reactive-ws"))]
@@ -17237,17 +17311,19 @@ where
                 SubscriberRpcCause::StreamSubscription,
                 SubscriberRpcMethod::EthSubscribe,
             );
-            let stream = self
+            let subscription = self
                 .provider
                 .subscribe::<_, BaseFlashblockWirePayload>(("newFlashblocks",))
                 .channel_size(self.config.max_batch_size.max(1))
                 .await
-                .map_err(provider_error)?
-                .into_stream()
-                .map(|payload| SubscriberEvent::BaseFlashblockTimed {
+                .map_err(provider_error)?;
+            let guard = UnsubscribeOnDrop::new(self.provider.root().clone(), &subscription);
+            let stream = guard.hold(subscription.into_stream()).map(|payload| {
+                SubscriberEvent::BaseFlashblockTimed {
                     payload,
                     timing: FlashblockIngressTiming::new(Instant::now()),
-                });
+                }
+            });
             Ok(stream_with_termination(
                 stream,
                 SubscriberStreamSource::BaseFlashblocks,
@@ -17308,13 +17384,15 @@ where
                 SubscriberRpcCause::StreamSubscription,
                 SubscriberRpcMethod::EthSubscribe,
             );
-            let stream = self
+            let subscription = self
                 .provider
                 .subscribe_pending_transactions()
                 .channel_size(self.config.max_batch_size.max(1))
                 .await
-                .map_err(provider_error)?
-                .into_stream()
+                .map_err(provider_error)?;
+            let guard = UnsubscribeOnDrop::new(self.provider.root().clone(), &subscription);
+            let stream = guard
+                .hold(subscription.into_stream())
                 .map(SubscriberEvent::PendingHash);
             Ok(stream_with_termination(
                 stream,
@@ -17345,7 +17423,8 @@ where
                 .channel_size(self.config.max_batch_size.max(1))
                 .await
                 .map_err(provider_error)?;
-            Ok(gap_observing_stream(
+            let guard = UnsubscribeOnDrop::new(self.provider.root().clone(), &subscription);
+            Ok(guard.hold(gap_observing_stream(
                 subscription,
                 SubscriberStreamSource::PubSubBlockHeaders,
                 Arc::clone(&self.gap_counters),
@@ -17356,7 +17435,7 @@ where
                     #[cfg(feature = "ingress-timing")]
                     timing,
                 },
-            ))
+            )))
         }
 
         #[cfg(not(feature = "reactive-ws"))]
@@ -19754,6 +19833,49 @@ where
     }
 }
 
+/// Releases one pubsub subscription at the node when its stream is dropped.
+///
+/// `alloy-pubsub` keeps a subscription (and re-issues it after a reconnect)
+/// until it is explicitly unsubscribed; dropping the receiver alone does not.
+#[cfg(feature = "reactive-ws")]
+struct UnsubscribeOnDrop<N: Network> {
+    root: RootProvider<N>,
+    local_id: B256,
+}
+
+#[cfg(feature = "reactive-ws")]
+impl<N: Network> UnsubscribeOnDrop<N> {
+    fn new<T>(root: RootProvider<N>, subscription: &crate::alloy_pubsub::Subscription<T>) -> Self {
+        Self {
+            root,
+            local_id: *subscription.local_id(),
+        }
+    }
+
+    /// Tie the subscription's lifetime to `stream`.
+    fn hold<S: futures::Stream + Send + 'static>(self, stream: S) -> BoxStream<'static, S::Item>
+    where
+        S::Item: 'static,
+    {
+        stream
+            .map(move |item| {
+                let _guard = &self;
+                item
+            })
+            .boxed()
+    }
+}
+
+#[cfg(feature = "reactive-ws")]
+impl<N: Network> Drop for UnsubscribeOnDrop<N> {
+    fn drop(&mut self) {
+        // Only queues a command for the pubsub service, so it cannot block.
+        if let Err(error) = self.root.unsubscribe(self.local_id) {
+            tracing::debug!(%error, "failed to unsubscribe a dropped pubsub stream");
+        }
+    }
+}
+
 /// Turn a pubsub subscription into a stream that reports dropped notifications
 /// instead of hiding them.
 ///
@@ -19964,17 +20086,19 @@ where
                     SubscriberRpcCause::StreamSubscription,
                     SubscriberRpcMethod::EthSubscribe,
                 );
-                let stream = provider
+                let subscription = provider
                     .subscribe::<_, Log>(("pendingLogs", params))
                     .channel_size(channel_size.max(1))
                     .await
-                    .map_err(provider_error)?
-                    .into_stream()
-                    .map(move |log| SubscriberEvent::BasePendingLogTimed {
+                    .map_err(provider_error)?;
+                let guard = UnsubscribeOnDrop::new(provider.clone(), &subscription);
+                let stream = guard.hold(subscription.into_stream()).map(move |log| {
+                    SubscriberEvent::BasePendingLogTimed {
                         source_id: id,
                         log,
                         timing: FlashblockIngressTiming::new(Instant::now()),
-                    });
+                    }
+                });
                 Ok(stream_with_termination(stream, source))
             }
             #[cfg(not(feature = "reactive-ws"))]
@@ -19992,16 +20116,18 @@ where
                     SubscriberRpcCause::StreamSubscription,
                     SubscriberRpcMethod::EthSubscribe,
                 );
-                let stream = provider
+                let subscription = provider
                     .subscribe::<_, BaseFlashblockWirePayload>(("newFlashblocks",))
                     .channel_size(channel_size.max(1))
                     .await
-                    .map_err(provider_error)?
-                    .into_stream()
-                    .map(|payload| SubscriberEvent::BaseFlashblockTimed {
+                    .map_err(provider_error)?;
+                let guard = UnsubscribeOnDrop::new(provider.clone(), &subscription);
+                let stream = guard.hold(subscription.into_stream()).map(|payload| {
+                    SubscriberEvent::BaseFlashblockTimed {
                         payload,
                         timing: FlashblockIngressTiming::new(Instant::now()),
-                    });
+                    }
+                });
                 Ok(stream_with_termination(
                     stream,
                     SubscriberStreamSource::BaseFlashblocks,
