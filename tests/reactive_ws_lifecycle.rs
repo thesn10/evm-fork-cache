@@ -368,3 +368,60 @@ async fn drop_returns_at_once_without_a_socket_or_service() {
         assert!(started.elapsed() < Duration::from_millis(100));
     }
 }
+
+/// One pool subscribed, its first log delivered through block `block`.
+async fn delivered_at<P>(node: &Node, subscriber: &mut Subscriber<P>, block: u64)
+where
+    P: Provider<Ethereum> + Send + Sync,
+{
+    subscriber
+        .add_interest_owner(owner("o1"), &interest(1, 1))
+        .unwrap();
+    assert!(poll(subscriber).await.is_none());
+    node.push(&node.subscription_for(1), 1, block);
+    assert_eq!(poll(subscriber).await.unwrap().unwrap(), [block]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_backfills_keep_at_most_one_staged_subscription() {
+    let node = Node::start().await;
+    let mut subscriber = subscriber(provider(&node).await, SubscriberConfig::default());
+    delivered_at(&node, &mut subscriber, 990).await;
+    node.state().fail_logs = true;
+
+    for address in 2..=5 {
+        let name = owner(&format!("o{address}"));
+        subscriber
+            .add_interest_owner(name, &interest(address, 1))
+            .unwrap();
+        assert!(poll(&mut subscriber).await.unwrap().is_err());
+        settle().await;
+        assert_eq!(node.live(), 2, "old stream plus one replacement");
+    }
+
+    node.state().fail_logs = false;
+    assert!(poll(&mut subscriber).await.is_none());
+    settle().await;
+    assert_eq!(node.live(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aborted_owner_keeps_the_old_stream_delivering() {
+    let node = Node::start().await;
+    let mut subscriber = subscriber(provider(&node).await, SubscriberConfig::default());
+    delivered_at(&node, &mut subscriber, 990).await;
+    let old = node.subscription_for(1);
+    node.state().fail_logs = true;
+    subscriber
+        .add_interest_owner(owner("o2"), &interest(2, 1))
+        .unwrap();
+    assert!(poll(&mut subscriber).await.unwrap().is_err());
+
+    subscriber.remove_interest_owner(&owner("o2"));
+    node.push(&old, 1, 991);
+
+    assert_eq!(poll(&mut subscriber).await.unwrap().unwrap(), [991]);
+    settle().await;
+    assert_eq!(node.live(), 1);
+    assert!(node.state().live.contains_key(&old));
+}

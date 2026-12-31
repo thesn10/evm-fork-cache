@@ -13241,11 +13241,9 @@ pub struct AlloySubscriber<P, N: Network = Ethereum> {
     log_source_ids: HashMap<Filter, usize>,
     next_log_source_id: usize,
     pending_backfills: VecDeque<QueuedSubscriberBackfill>,
-    /// Successfully connected sources whose subscribe-then-backfill step has
-    /// not committed yet. Installation happens before the backfill await, so a
-    /// cancelled reconcile keeps the live stream and retries only the missing
-    /// historical window.
-    pending_source_backfills: VecDeque<SubscriberStreamSource>,
+    /// Connected replacements that take over once every historical window is
+    /// fetched. A failed or cancelled reconcile keeps them for its retry.
+    staged: Vec<StagedStream<N>>,
     /// Log connect still in flight after its caller was cancelled.
     connecting: Option<ConnectingStream<N>>,
     /// Set when interest bookkeeping changed since the last successful stream
@@ -13327,6 +13325,14 @@ pub struct AlloySubscriber<P, N: Network = Ethereum> {
 struct ConnectingStream<N: Network> {
     source: SubscriberStreamSource,
     stream: BoxFuture<'static, Result<BoxStream<'static, SubscriberEvent<N>>, SubscriberError>>,
+}
+
+/// A connected source that is not polled yet.
+struct StagedStream<N: Network> {
+    source: SubscriberStreamSource,
+    stream: BoxStream<'static, SubscriberEvent<N>>,
+    /// Fetched historical window, delivered at switchover.
+    backfill: Option<SubscriberEvent<N>>,
 }
 
 struct OwnedSubscriberInterests<N: Network = Ethereum> {
@@ -13510,7 +13516,7 @@ impl<P, N: Network> AlloySubscriber<P, N> {
             log_source_ids: HashMap::new(),
             next_log_source_id: 0,
             pending_backfills: VecDeque::new(),
-            pending_source_backfills: VecDeque::new(),
+            staged: Vec::new(),
             connecting: None,
             sources_dirty: true,
             stream_revision: 0,
@@ -15036,7 +15042,7 @@ impl<P, N: Network> AlloySubscriber<P, N> {
         self.recent_compat_owner_input_refs.clear();
         self.recent_compat_owner_input_ref_sets.clear();
         self.pending_backfills.clear();
-        self.pending_source_backfills.clear();
+        self.staged.clear();
         self.pending_preconfirmation_invalidation = false;
         self.pending_flashblock_reconnects.clear();
         self.pending_flashblock_reconnect_sources.clear();
@@ -15054,6 +15060,8 @@ impl<P, N: Network> AlloySubscriber<P, N> {
     }
 
     fn reset_stream_topology(&mut self) {
+        self.staged.clear();
+
         #[cfg(feature = "raw-flashblocks-json")]
         let external = match &mut self.state {
             AlloySubscriberState::Active(streams) => streams
@@ -16682,16 +16690,13 @@ where
     ///
     /// Runs incrementally: the desired-vs-live diff only happens when interest
     /// bookkeeping changed since the last successful pass (`sources_dirty`), so
-    /// steady-state polling costs nothing here. Missing sources are connected,
-    /// sources for retired filters are dropped and unsubscribed at the node,
-    /// and unrelated live streams — with their
-    /// delivery and anchor state — are left untouched.
+    /// steady-state polling costs nothing here.
     ///
-    /// A newly connected log source whose filter already has a delivery anchor
-    /// is caught up from that anchor immediately after subscribing (the same
-    /// subscribe-then-backfill order the reconnect path uses). Together with
-    /// anchor seeding in [`Self::drain_pending_backfills`], that closes the
-    /// window between an adoption backfill and live stream start.
+    /// Missing sources are subscribed into `staged` and caught up there. Only
+    /// when all of that succeeded do they replace the retired sources, in one
+    /// step without an await, so live streams and delivery anchors stay as they
+    /// were after a failed or cancelled pass. Retired sources are unsubscribed
+    /// at the node.
     async fn ensure_streams(&mut self) -> Result<(), SubscriberError> {
         if !self.sources_dirty {
             return Ok(());
@@ -16702,25 +16707,48 @@ where
         // epoch can reconcile and activate instead of remaining dirty forever.
         if matches!(self.state, AlloySubscriberState::Uninitialized) && self.interests.is_empty() {
             self.discard_stale_connect(&[]).await;
+            self.staged.clear();
             self.bump_stream_revision();
             self.sources_dirty = false;
             return Ok(());
         }
 
+        // Drop attempts the interests no longer want
         let desired = self.stream_sources()?;
-        let missing: Vec<SubscriberStreamSource> = match &self.state {
-            AlloySubscriberState::Active(streams) => desired
+        self.staged.retain(|staged| {
+            desired
                 .iter()
-                .filter(|source| !streams.contains_source(source))
-                .cloned()
-                .collect(),
-            AlloySubscriberState::Uninitialized | AlloySubscriberState::Empty => desired.clone(),
-        };
+                .any(|source| source.same_source(&staged.source))
+        });
+
+        self.stage_missing_sources(&desired).await?;
+        self.backfill_staged_sources().await?;
+        self.activate_staged(&desired);
+        Ok(())
+    }
+
+    /// Subscribe every desired source that is neither live nor staged.
+    async fn stage_missing_sources(
+        &mut self,
+        desired: &[SubscriberStreamSource],
+    ) -> Result<(), SubscriberError> {
+        let missing: Vec<SubscriberStreamSource> = desired
+            .iter()
+            .filter(|source| !self.is_live(source) && !self.is_staged(source))
+            .cloned()
+            .collect();
         self.discard_stale_connect(&missing).await;
 
         for source in missing {
-            let stream = match self.connect_source_stream(source.clone()).await {
-                Ok(stream) => stream,
+            // The external update receiver can be taken only once, so it goes live at once.
+            #[cfg(feature = "raw-flashblocks-json")]
+            if source.is_external_flashblocks() {
+                let stream = self.connect_source_stream(source.clone()).await?;
+                self.install_source_stream(source, stream);
+                continue;
+            }
+            match self.stage_source(source.clone()).await {
+                Ok(()) => {}
                 Err(error)
                     if source.is_flashblocks()
                         && self.config.preconfirmations == PreconfirmationMode::Preferred =>
@@ -16736,53 +16764,98 @@ where
                             self.config.reconnect.retry_delay,
                         );
                     }
-                    continue;
                 }
                 Err(error) => return Err(error),
-            };
-            // Publish each successful connection before any later await. If a
-            // second connection or anchored catch-up fails/cancels, this stream
-            // remains live and the next reconcile skips reconnecting it.
-            self.install_source_stream(source.clone(), stream);
-            if self.source_requires_backfill(&source) {
-                self.queue_source_backfill(source);
             }
         }
+        Ok(())
+    }
 
-        while let Some(source) = self.pending_source_backfills.front().cloned() {
-            let desired_and_live = desired.iter().any(|item| item.same_key(&source))
-                && matches!(
-                    &self.state,
-                    AlloySubscriberState::Active(streams) if streams.contains_source(&source)
-                );
-            if !desired_and_live {
-                self.pending_source_backfills.pop_front();
+    /// Subscribe one source into `staged`, unless it waits there already.
+    async fn stage_source(
+        &mut self,
+        source: SubscriberStreamSource,
+    ) -> Result<(), SubscriberError> {
+        if self.is_staged(&source) {
+            return Ok(());
+        }
+        let stream = self.connect_source_stream(source.clone()).await?;
+        self.staged.push(StagedStream {
+            source,
+            stream,
+            backfill: None,
+        });
+        Ok(())
+    }
+
+    /// Fetch the historical window of every staged source that needs one.
+    ///
+    /// Subscribing first and fetching second leaves no block between the two.
+    async fn backfill_staged_sources(&mut self) -> Result<(), SubscriberError> {
+        for index in 0..self.staged.len() {
+            if self.staged[index].backfill.is_some() {
                 continue;
             }
-
-            // Anchored catch-up for a source with a known delivery watermark
-            // (seeded by a drained adoption backfill, or inherited from a
-            // filter shape that was live before): subscribe first, then fetch
-            // the gap, so nothing lands between the two. Pop only after the
-            // request succeeds; errors and cancellation retain retry intent.
-            let event = self.backfill_reconnected_source(&source).await?;
-            self.pending_source_backfills.pop_front();
-            if let Some(event) = event {
-                self.enqueue_event(event);
-            }
+            let source = self.staged[index].source.clone();
+            let Some(from_block) = self.backfill_from(&source) else {
+                continue;
+            };
+            let event = self
+                .backfill_source_window(&source, from_block, SubscriberRpcCause::ReconnectBackfill)
+                .await?;
+            self.staged[index].backfill = event;
         }
+        Ok(())
+    }
 
+    /// Replace the retired sources with the staged ones. Must not await.
+    fn activate_staged(&mut self, desired: &[SubscriberStreamSource]) {
+        let staged = std::mem::take(&mut self.staged);
         if let AlloySubscriberState::Active(streams) = &mut self.state {
-            streams.retain_sources(&desired);
-            if streams.is_empty() {
-                self.state = AlloySubscriberState::Empty;
-            }
+            streams.retain_sources(desired);
+        }
+        for entry in staged {
+            self.activate(entry);
+        }
+        if matches!(&self.state, AlloySubscriberState::Active(streams) if streams.is_empty()) {
+            self.state = AlloySubscriberState::Empty;
         }
 
         self.bump_stream_revision();
         self.sources_dirty = false;
         self.retire_unreferenced_filters();
-        Ok(())
+    }
+
+    /// Make one staged source live and deliver its window.
+    fn activate(&mut self, staged: StagedStream<N>) {
+        if let Some(id) = staged.source.log_id()
+            && let Some(from_block) = self.backfill_from(&staged.source)
+        {
+            self.last_seen_log_blocks.entry(id).or_insert(from_block);
+        }
+        self.install_source_stream(staged.source, staged.stream);
+        if let Some(event) = staged.backfill {
+            self.enqueue_event(event);
+        }
+    }
+
+    /// Where a newly subscribed log source has to catch up from, if anywhere.
+    fn backfill_from(&self, source: &SubscriberStreamSource) -> Option<u64> {
+        let id = source.log_id()?;
+        self.last_seen_log_blocks
+            .get(&id)
+            .or_else(|| self.last_seen_log_blocks.values().min())
+            .copied()
+    }
+
+    fn is_live(&self, source: &SubscriberStreamSource) -> bool {
+        matches!(&self.state, AlloySubscriberState::Active(streams) if streams.contains_source(source))
+    }
+
+    fn is_staged(&self, source: &SubscriberStreamSource) -> bool {
+        self.staged
+            .iter()
+            .any(|staged| staged.source.same_source(source))
     }
 
     fn install_source_stream(
@@ -16803,8 +16876,7 @@ where
                 self.state = AlloySubscriberState::Active(streams);
             }
         }
-        // A partially completed reconcile is still a topology change. Advance
-        // the revision now rather than only at the final clean boundary.
+        // Any installed stream changes the topology, also outside a reconcile.
         self.bump_stream_revision();
     }
 
@@ -16839,21 +16911,6 @@ where
             return;
         }
         self.schedule_flashblock_reconnect(source, self.config.reconnect.max_delay);
-    }
-
-    fn source_requires_backfill(&self, source: &SubscriberStreamSource) -> bool {
-        matches!(source, SubscriberStreamSource::PubSubLog { id, .. }
-            if self.last_seen_log_blocks.contains_key(id))
-    }
-
-    fn queue_source_backfill(&mut self, source: SubscriberStreamSource) {
-        if !self
-            .pending_source_backfills
-            .iter()
-            .any(|pending| pending.same_key(&source))
-        {
-            self.pending_source_backfills.push_back(source);
-        }
     }
 
     /// Fetch queued adoption/continuity backfills, oldest first.
@@ -17033,13 +17090,9 @@ where
 
     fn pubsub_stream_sources(&mut self) -> Vec<SubscriberStreamSource> {
         let mut sources = Vec::new();
-        let inherited_anchor = self.last_seen_log_blocks.values().copied().min();
 
         for filter in self.log_stream_filters() {
             let id = self.log_source_id(&filter);
-            if let Some(anchor) = inherited_anchor {
-                self.last_seen_log_blocks.entry(id).or_insert(anchor);
-            }
             sources.push(SubscriberStreamSource::PubSubLog { id, filter });
         }
 
@@ -17670,6 +17723,7 @@ where
             .retain(|record| record.scope != SubscriberInputScope::Preconfirmed);
         self.pending_preconfirmation_invalidation = true;
         self.reset_flashblock_tracking();
+        self.staged.retain(|staged| !staged.source.is_flashblocks());
         if let Some(provider) = self.provider_ref.as_mut() {
             provider.generation = provider.generation.saturating_add(1);
         }
@@ -19312,33 +19366,32 @@ where
         &mut self,
         source: SubscriberStreamSource,
     ) -> Result<Option<SubscriberEvent<N>>, SubscriberError> {
-        if matches!(
-            &self.state,
-            AlloySubscriberState::Active(streams) if streams.contains_source(&source)
-        ) {
-            // A prior attempt installed the stream before its catch-up await
-            // failed or was cancelled. Retry only the unfinished historical
-            // window; reconnecting again would create a duplicate live source.
-            let backfill_event = self.backfill_reconnected_source(&source).await?;
-            self.pending_source_backfills
-                .retain(|pending| !pending.same_key(&source));
-            return Ok(backfill_event);
+        if !self.is_live(&source) {
+            self.stage_source(source.clone()).await?;
         }
-        let stream = self.connect_source_stream(source.clone()).await?;
-        if !matches!(self.state, AlloySubscriberState::Active(_)) {
-            return Err(SubscriberError::Provider(
-                "Alloy subscriber state changed before reconnect completed".to_owned(),
-            ));
-        }
-        self.install_source_stream(source.clone(), stream);
-        if self.source_requires_backfill(&source) {
-            self.queue_source_backfill(source.clone());
-        }
-        let backfill_event = self.backfill_reconnected_source(&source).await?;
-        self.pending_source_backfills
-            .retain(|pending| !pending.same_key(&source));
+        let event = match self.backfill_from(&source) {
+            Some(from_block) => {
+                self.backfill_source_window(
+                    &source,
+                    from_block,
+                    SubscriberRpcCause::ReconnectBackfill,
+                )
+                .await?
+            }
+            None => None,
+        };
 
-        Ok(backfill_event)
+        // Switch over; the caller enqueues the window
+        if let Some(index) = self
+            .staged
+            .iter()
+            .position(|staged| staged.source.same_source(&source))
+        {
+            let mut staged = self.staged.remove(index);
+            staged.backfill = None;
+            self.activate(staged);
+        }
+        Ok(event)
     }
 
     /// Recover from notification loss on a still-connected stream.
@@ -19379,8 +19432,9 @@ where
                         source.label()
                     )));
                 }
+                let from_block = self.last_seen_log_blocks[id];
                 let event = self
-                    .backfill_source_window(source, SubscriberRpcCause::GapBackfill)
+                    .backfill_source_window(source, from_block, SubscriberRpcCause::GapBackfill)
                     .await?;
                 self.gap_counters.record_log_gap_healed();
                 Ok(event)
@@ -19399,35 +19453,17 @@ where
         }
     }
 
-    async fn backfill_reconnected_source(
-        &mut self,
-        source: &SubscriberStreamSource,
-    ) -> Result<Option<SubscriberEvent<N>>, SubscriberError> {
-        self.backfill_source_window(source, SubscriberRpcCause::ReconnectBackfill)
-            .await
-    }
-
-    /// Refetch a log source's window from its delivery anchor to the current
-    /// head.
+    /// Refetch a log source's window from `from_block` to the current head.
     ///
-    /// Shared by the two situations that lose a bounded range of canonical logs
-    /// — a stream that terminated and reconnected, and a stream that stayed
-    /// connected but dropped notifications. `cause` attributes the requests to
-    /// whichever of those spent them, so
-    /// [`rpc_stats`](Self::rpc_stats) can distinguish reconnect churn from
-    /// backpressure loss.
+    /// `cause` attributes the requests, so [`rpc_stats`](Self::rpc_stats) can
+    /// distinguish reconnect churn from backpressure loss.
     async fn backfill_source_window(
         &mut self,
         source: &SubscriberStreamSource,
+        from_block: u64,
         cause: SubscriberRpcCause,
     ) -> Result<Option<SubscriberEvent<N>>, SubscriberError> {
-        if source.is_flashblocks() {
-            return Ok(None);
-        }
         let SubscriberStreamSource::PubSubLog { id, filter } = source else {
-            return Ok(None);
-        };
-        let Some(from_block) = self.last_seen_log_blocks.get(id).copied() else {
             return Ok(None);
         };
 
@@ -24689,7 +24725,7 @@ mod subscriber_helper_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[cfg(feature = "reactive-polling")]
-    async fn ensure_streams_retains_each_successful_connection_across_later_failure() {
+    async fn ensure_streams_stages_successful_connections_until_all_succeed() {
         let asserter = Asserter::new();
         asserter.push_success(&U256::from(1));
         asserter.push_failure_msg("second filter connection failed");
@@ -24714,16 +24750,15 @@ mod subscriber_helper_tests {
             .expect_err("second provider connection is forced to fail");
         assert!(matches!(error, SubscriberError::Provider(_)));
         assert!(subscriber.sources_dirty);
-        let retained_streams = match &subscriber.state {
-            AlloySubscriberState::Active(streams) => Some(streams.len()),
-            AlloySubscriberState::Uninitialized | AlloySubscriberState::Empty => None,
-        };
         assert_eq!(
-            retained_streams,
-            Some(1),
-            "first connection must survive later error {error:?}; revision {}",
-            subscriber.stream_revision
+            subscriber.staged.len(),
+            1,
+            "first connection must survive later error {error:?}"
         );
+        assert!(matches!(
+            subscriber.state,
+            AlloySubscriberState::Uninitialized
+        ));
 
         asserter.push_success(&U256::from(2));
         subscriber
@@ -24740,7 +24775,7 @@ mod subscriber_helper_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[cfg(feature = "reactive-ws")]
-    async fn cancelled_post_install_backfill_is_retried_without_reconnecting() {
+    async fn cancelled_staged_backfill_is_retried_without_reconnecting() {
         let asserter = Asserter::new();
         let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
         let mut subscriber = AlloySubscriber::<_, Ethereum>::new(
@@ -24758,41 +24793,14 @@ mod subscriber_helper_tests {
             .expect("one desired source")
             .pop()
             .expect("log source");
-        let SubscriberStreamSource::PubSubLog { id, .. } = source else {
-            panic!("expected pubsub log source")
-        };
+        let id = source.log_id().expect("expected pubsub log source");
         subscriber.last_seen_log_blocks.insert(id, 6);
-
-        {
-            let source = SubscriberStreamSource::PubSubLog {
-                id,
-                filter: subscriber
-                    .log_stream_filters()
-                    .pop()
-                    .expect("provider filter"),
-            };
-            let interrupted = async {
-                subscriber.install_source_stream(
-                    source.clone(),
-                    stream::pending::<SubscriberEvent<Ethereum>>().boxed(),
-                );
-                subscriber.queue_source_backfill(source);
-                subscriber.sources_dirty = true;
-                futures::future::pending::<()>().await;
-            };
-            futures::pin_mut!(interrupted);
-            poll_fn(|cx| {
-                assert!(interrupted.as_mut().poll(cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-        }
-
-        assert_eq!(subscriber.pending_source_backfills.len(), 1);
-        assert!(matches!(
-            &subscriber.state,
-            AlloySubscriberState::Active(streams) if streams.len() == 1
-        ));
+        // A reconcile cancelled during its window leaves the connection staged.
+        subscriber.staged.push(StagedStream {
+            source,
+            stream: stream::pending::<SubscriberEvent<Ethereum>>().boxed(),
+            backfill: None,
+        });
 
         asserter.push_success(&7u64);
         asserter.push_success(&Vec::<Log>::new());
@@ -24801,7 +24809,7 @@ mod subscriber_helper_tests {
             .await
             .expect("retry completes only the pending historical window");
 
-        assert!(subscriber.pending_source_backfills.is_empty());
+        assert!(subscriber.staged.is_empty());
         assert!(!subscriber.sources_dirty);
         assert!(matches!(
             &subscriber.state,
