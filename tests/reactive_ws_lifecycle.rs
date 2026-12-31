@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{Address, B256, U256};
 use evm_fork_cache::alloy_network::Ethereum;
 use evm_fork_cache::alloy_provider::{Provider, ProviderBuilder, WsConnect};
-use evm_fork_cache::alloy_rpc_types_eth::{Filter, Log};
+use evm_fork_cache::alloy_rpc_types_eth::Filter;
 use evm_fork_cache::reactive::*;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -424,4 +424,55 @@ async fn aborted_owner_keeps_the_old_stream_delivering() {
     settle().await;
     assert_eq!(node.live(), 1);
     assert!(node.state().live.contains_key(&old));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_grown_filter_catches_up_and_from_the_one_it_replaces() {
+    let node = Node::start().await;
+    let mut subscriber = subscriber(provider(&node).await, SubscriberConfig::default());
+    subscriber
+        .add_interest_owner(owner("busy"), &interest(1, 1))
+        .unwrap();
+    subscriber
+        .add_interest_owner(owner("quiet"), &interest(2, 2))
+        .unwrap();
+    assert!(poll(&mut subscriber).await.is_none());
+    node.push(&node.subscription_for(2), 2, 10);
+    assert_eq!(poll(&mut subscriber).await.unwrap().unwrap(), [10]);
+    node.push(&node.subscription_for(1), 1, 999);
+    assert_eq!(poll(&mut subscriber).await.unwrap().unwrap(), [999]);
+
+    subscriber
+        .add_interest_owner(owner("fresh"), &interest(3, 3))
+        .unwrap();
+    assert!(poll(&mut subscriber).await.is_none());
+    assert_eq!(node.from_blocks(), [] as [u64; 0]);
+
+    subscriber
+        .add_interest_owner(owner("busy2"), &interest(4, 1))
+        .unwrap();
+    poll(&mut subscriber).await;
+    assert_eq!(node.from_blocks()[0], 999);
+    assert!(node.from_blocks().iter().all(|from| *from == 999));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_window_still_moves_the_anchor() {
+    let node = Node::start().await;
+    let mut subscriber = subscriber(provider(&node).await, SubscriberConfig::default());
+    delivered_at(&node, &mut subscriber, 990).await;
+
+    subscriber
+        .add_interest_owner(owner("o2"), &interest(2, 1))
+        .unwrap();
+    assert!(poll(&mut subscriber).await.is_none());
+    let first = node.from_blocks().len();
+    node.state().head = 1010;
+    subscriber
+        .add_interest_owner(owner("o3"), &interest(3, 1))
+        .unwrap();
+    assert!(poll(&mut subscriber).await.is_none());
+
+    assert_eq!(node.from_blocks()[0], 990);
+    assert_eq!(node.from_blocks()[first], 1000);
 }

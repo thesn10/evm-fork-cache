@@ -9441,6 +9441,24 @@ fn filter_subsumes(left: &Filter, right: &Filter) -> bool {
             .all(|(left, right)| filter_set_subsumes(left, right))
 }
 
+/// Whether some log can match both filters.
+fn filters_overlap(left: &Filter, right: &Filter) -> bool {
+    filter_sets_overlap(&left.address, &right.address)
+        && left
+            .topics
+            .iter()
+            .zip(right.topics.iter())
+            .all(|(left, right)| filter_sets_overlap(left, right))
+}
+
+fn filter_sets_overlap<T: Eq + Hash>(left: &FilterSet<T>, right: &FilterSet<T>) -> bool {
+    left.is_empty()
+        || right.is_empty()
+        || left
+            .iter()
+            .any(|value| right.iter().any(|other| other == value))
+}
+
 fn filter_set_subsumes<T: Eq + Hash>(left: &FilterSet<T>, right: &FilterSet<T>) -> bool {
     left.is_empty()
         || (!right.is_empty()
@@ -13244,6 +13262,9 @@ pub struct AlloySubscriber<P, N: Network = Ethereum> {
     /// Connected replacements that take over once every historical window is
     /// fetched. A failed or cancelled reconcile keeps them for its retry.
     staged: Vec<StagedStream<N>>,
+    /// Log sources that ended and are uncovered from a block on. They count as
+    /// predecessors of their replacements until those took over.
+    owed_backfills: Vec<OwedBackfill>,
     /// Log connect still in flight after its caller was cancelled.
     connecting: Option<ConnectingStream<N>>,
     /// Set when interest bookkeeping changed since the last successful stream
@@ -13324,8 +13345,10 @@ pub struct AlloySubscriber<P, N: Network = Ethereum> {
 /// A log subscribe request that outlives the poll that issued it.
 struct ConnectingStream<N: Network> {
     source: SubscriberStreamSource,
-    stream: BoxFuture<'static, Result<BoxStream<'static, SubscriberEvent<N>>, SubscriberError>>,
+    staged: ConnectFuture<N>,
 }
+
+type ConnectFuture<N> = BoxFuture<'static, Result<StagedStream<N>, SubscriberError>>;
 
 /// A connected source that is not polled yet.
 struct StagedStream<N: Network> {
@@ -13333,6 +13356,15 @@ struct StagedStream<N: Network> {
     stream: BoxStream<'static, SubscriberEvent<N>>,
     /// Fetched historical window, delivered at switchover.
     backfill: Option<SubscriberEvent<N>>,
+    /// Highest block known before a log source subscribed.
+    since: Option<u64>,
+}
+
+/// A log window still to be fetched for `source`.
+#[derive(Clone)]
+struct OwedBackfill {
+    source: SubscriberStreamSource,
+    from_block: u64,
 }
 
 struct OwnedSubscriberInterests<N: Network = Ethereum> {
@@ -13517,6 +13549,7 @@ impl<P, N: Network> AlloySubscriber<P, N> {
             next_log_source_id: 0,
             pending_backfills: VecDeque::new(),
             staged: Vec::new(),
+            owed_backfills: Vec::new(),
             connecting: None,
             sources_dirty: true,
             stream_revision: 0,
@@ -14800,20 +14833,30 @@ impl<P, N: Network> AlloySubscriber<P, N> {
     /// Delivery anchor (last block known fully delivered) for `filter`, if the
     /// filter has a source id and has seen delivery.
     fn log_anchor(&self, filter: &Filter) -> Option<u64> {
-        if let Some(anchor) = self
+        let own = self
             .log_source_ids
             .get(filter)
-            .and_then(|id| self.last_seen_log_blocks.get(id))
-        {
-            return Some(*anchor);
-        }
+            .and_then(|id| self.covered(*id));
 
         // Logical owner filters may be represented by a broader provider
-        // stream after fan-in. Its oldest live watermark is a conservative
-        // continuity anchor: it can cause extra backfill, never a missed log.
-        self.log_source_ids
-            .values()
-            .filter_map(|id| self.last_seen_log_blocks.get(id).copied())
+        // stream after fan-in. The oldest watermark of any overlapping stream is
+        // a conservative continuity anchor: extra backfill, never a missed log.
+        own.or_else(|| {
+            self.log_source_ids
+                .iter()
+                .filter(|(known, _)| filters_overlap(known, filter))
+                .filter_map(|(_, id)| self.covered(*id))
+                .min()
+        })
+    }
+
+    /// Block up to which the log source `id` has delivered everything.
+    fn covered(&self, id: usize) -> Option<u64> {
+        self.owed_backfills
+            .iter()
+            .filter(|owed| owed.source.log_id() == Some(id))
+            .map(|owed| owed.from_block)
+            .chain(self.last_seen_log_blocks.get(&id).copied())
             .min()
     }
 
@@ -14875,6 +14918,14 @@ impl<P, N: Network> AlloySubscriber<P, N> {
     #[allow(clippy::mutable_key_type)]
     fn retire_unreferenced_filters(&mut self) {
         let mut live: HashSet<Filter> = self.log_stream_filters().into_iter().collect();
+        live.extend(
+            self.owed_backfills
+                .iter()
+                .filter_map(|owed| match &owed.source {
+                    SubscriberStreamSource::PubSubLog { filter, .. } => Some(filter.clone()),
+                    _ => None,
+                }),
+        );
         if let AlloySubscriberState::Active(streams) = &self.state {
             for entry in &streams.entries {
                 match &entry.source {
@@ -15043,6 +15094,7 @@ impl<P, N: Network> AlloySubscriber<P, N> {
         self.recent_compat_owner_input_ref_sets.clear();
         self.pending_backfills.clear();
         self.staged.clear();
+        self.owed_backfills.clear();
         self.pending_preconfirmation_invalidation = false;
         self.pending_flashblock_reconnects.clear();
         self.pending_flashblock_reconnect_sources.clear();
@@ -15457,6 +15509,8 @@ enum SubscriberEvent<N: Network> {
     BackfilledLogs {
         source_id: usize,
         logs: Vec<Log>,
+        /// Upper bound of the fetched window.
+        through: u64,
     },
     Logs(Vec<Log>),
     BlockHeader {
@@ -16698,7 +16752,7 @@ where
     /// were after a failed or cancelled pass. Retired sources are unsubscribed
     /// at the node.
     async fn ensure_streams(&mut self) -> Result<(), SubscriberError> {
-        if !self.sources_dirty {
+        if !self.sources_dirty && self.owed_backfills.is_empty() {
             return Ok(());
         }
         // An interest-less subscriber never touches the provider
@@ -16708,6 +16762,7 @@ where
         if matches!(self.state, AlloySubscriberState::Uninitialized) && self.interests.is_empty() {
             self.discard_stale_connect(&[]).await;
             self.staged.clear();
+            self.owed_backfills.clear();
             self.bump_stream_revision();
             self.sources_dirty = false;
             return Ok(());
@@ -16722,7 +16777,8 @@ where
         });
 
         self.stage_missing_sources(&desired).await?;
-        self.backfill_staged_sources().await?;
+        self.backfill_owed_live_sources(&desired).await?;
+        self.backfill_staged_sources(&desired).await?;
         self.activate_staged(&desired);
         Ok(())
     }
@@ -16779,25 +16835,68 @@ where
         if self.is_staged(&source) {
             return Ok(());
         }
-        let stream = self.connect_source_stream(source.clone()).await?;
-        self.staged.push(StagedStream {
-            source,
-            stream,
-            backfill: None,
-        });
+        let staged = match source {
+            SubscriberStreamSource::PubSubLog { id, filter } => {
+                self.connect_pubsub_log_stream(id, filter).await?
+            }
+            source => StagedStream {
+                stream: self.connect_source_stream(source.clone()).await?,
+                source,
+                backfill: None,
+                since: None,
+            },
+        };
+        self.staged.push(staged);
+        Ok(())
+    }
+
+    /// Fetch windows that a live source still owes.
+    async fn backfill_owed_live_sources(
+        &mut self,
+        desired: &[SubscriberStreamSource],
+    ) -> Result<(), SubscriberError> {
+        while let Some(owed) = self
+            .owed_backfills
+            .iter()
+            .find(|owed| {
+                self.is_live(&owed.source)
+                    && desired.iter().any(|item| item.same_source(&owed.source))
+            })
+            .cloned()
+        {
+            let from_block = owed
+                .source
+                .log_id()
+                .and_then(|id| self.covered(id))
+                .unwrap_or(owed.from_block);
+            let event = self
+                .backfill_source_window(
+                    &owed.source,
+                    from_block,
+                    SubscriberRpcCause::ReconnectBackfill,
+                )
+                .await?;
+            match event {
+                Some(event) => self.enqueue_event(event),
+                None => self.settle_backfill(owed.source.log_id()),
+            }
+        }
         Ok(())
     }
 
     /// Fetch the historical window of every staged source that needs one.
     ///
     /// Subscribing first and fetching second leaves no block between the two.
-    async fn backfill_staged_sources(&mut self) -> Result<(), SubscriberError> {
+    async fn backfill_staged_sources(
+        &mut self,
+        desired: &[SubscriberStreamSource],
+    ) -> Result<(), SubscriberError> {
         for index in 0..self.staged.len() {
             if self.staged[index].backfill.is_some() {
                 continue;
             }
             let source = self.staged[index].source.clone();
-            let Some(from_block) = self.backfill_from(&source) else {
+            let Some(from_block) = self.backfill_from(&source, desired) else {
                 continue;
             };
             let event = self
@@ -16810,12 +16909,20 @@ where
 
     /// Replace the retired sources with the staged ones. Must not await.
     fn activate_staged(&mut self, desired: &[SubscriberStreamSource]) {
-        let staged = std::mem::take(&mut self.staged);
+        // Anchors come from the predecessors, so read them before retiring those
+        let staged: Vec<(Option<u64>, StagedStream<N>)> = std::mem::take(&mut self.staged)
+            .into_iter()
+            .map(|staged| {
+                let anchor = self.backfill_from(&staged.source, desired).or(staged.since);
+                (anchor, staged)
+            })
+            .collect();
         if let AlloySubscriberState::Active(streams) = &mut self.state {
             streams.retain_sources(desired);
         }
-        for entry in staged {
-            self.activate(entry);
+        self.owed_backfills.clear();
+        for (anchor, staged) in staged {
+            self.activate(staged, anchor);
         }
         if matches!(&self.state, AlloySubscriberState::Active(streams) if streams.is_empty()) {
             self.state = AlloySubscriberState::Empty;
@@ -16826,12 +16933,10 @@ where
         self.retire_unreferenced_filters();
     }
 
-    /// Make one staged source live and deliver its window.
-    fn activate(&mut self, staged: StagedStream<N>) {
-        if let Some(id) = staged.source.log_id()
-            && let Some(from_block) = self.backfill_from(&staged.source)
-        {
-            self.last_seen_log_blocks.entry(id).or_insert(from_block);
+    /// Make one staged source live, covered up to `anchor` or its delivered window.
+    fn activate(&mut self, staged: StagedStream<N>, anchor: Option<u64>) {
+        if let (Some(id), Some(anchor)) = (staged.source.log_id(), anchor) {
+            self.last_seen_log_blocks.insert(id, anchor);
         }
         self.install_source_stream(staged.source, staged.stream);
         if let Some(event) = staged.backfill {
@@ -16839,13 +16944,64 @@ where
         }
     }
 
-    /// Where a newly subscribed log source has to catch up from, if anywhere.
-    fn backfill_from(&self, source: &SubscriberStreamSource) -> Option<u64> {
-        let id = source.log_id()?;
+    /// Where a new log source has to catch up from: the lowest block covered by
+    /// itself or by a source it replaces. `None` for a filter nothing covered.
+    fn backfill_from(
+        &self,
+        source: &SubscriberStreamSource,
+        desired: &[SubscriberStreamSource],
+    ) -> Option<u64> {
+        let SubscriberStreamSource::PubSubLog { id, filter } = source else {
+            return None;
+        };
+        let live = match &self.state {
+            AlloySubscriberState::Active(streams) => streams.entries.as_slice(),
+            AlloySubscriberState::Uninitialized | AlloySubscriberState::Empty => &[],
+        };
+        live.iter()
+            .map(|entry| &entry.source)
+            .chain(self.owed_backfills.iter().map(|owed| &owed.source))
+            .filter(|old| !desired.iter().any(|item| item.same_key(old)))
+            .filter_map(|old| match old {
+                SubscriberStreamSource::PubSubLog {
+                    id,
+                    filter: replaced,
+                } if filters_overlap(replaced, filter) => self.covered(*id),
+                _ => None,
+            })
+            .chain(self.covered(*id))
+            .min()
+    }
+
+    /// Remember that a log source is uncovered, before anything is awaited.
+    fn owe_backfill(&mut self, source: &SubscriberStreamSource) {
+        let Some(from_block) = source.log_id().and_then(|id| self.covered(id)) else {
+            return;
+        };
+        self.settle_backfill(source.log_id());
+        self.owed_backfills.push(OwedBackfill {
+            source: source.clone(),
+            from_block,
+        });
+    }
+
+    fn settle_backfill(&mut self, id: Option<usize>) {
+        self.owed_backfills
+            .retain(|owed| owed.source.log_id() != id);
+    }
+
+    /// A head at `number` voids coverage above it; heads never extend coverage.
+    fn lower_anchors(&mut self, number: u64) {
         self.last_seen_log_blocks
-            .get(&id)
-            .or_else(|| self.last_seen_log_blocks.values().min())
-            .copied()
+            .values_mut()
+            .for_each(|anchor| *anchor = (*anchor).min(number));
+        self.owed_backfills
+            .iter_mut()
+            .for_each(|owed| owed.from_block = owed.from_block.min(number));
+        self.staged
+            .iter_mut()
+            .filter_map(|staged| staged.since.as_mut())
+            .for_each(|since| *since = (*since).min(number));
     }
 
     fn is_live(&self, source: &SubscriberStreamSource) -> bool {
@@ -17171,7 +17327,8 @@ where
     ) -> Result<BoxStream<'static, SubscriberEvent<N>>, SubscriberError> {
         match source {
             SubscriberStreamSource::PubSubLog { id, filter } => {
-                self.connect_pubsub_log_stream(id, filter).await
+                let staged = self.connect_pubsub_log_stream(id, filter).await?;
+                Ok(staged.stream)
             }
             SubscriberStreamSource::BasePendingLog { id, filter } => {
                 self.connect_base_pending_log_stream(id, filter).await
@@ -17227,7 +17384,7 @@ where
         {
             return;
         }
-        let abandoned = (&mut pending.stream).await;
+        let abandoned = (&mut pending.staged).await;
         self.connecting = None;
         drop(abandoned);
     }
@@ -17237,44 +17394,59 @@ where
         &mut self,
         id: usize,
         filter: Filter,
-    ) -> Result<BoxStream<'static, SubscriberEvent<N>>, SubscriberError> {
+    ) -> Result<StagedStream<N>, SubscriberError> {
         let source = SubscriberStreamSource::PubSubLog { id, filter };
         self.discard_stale_connect(std::slice::from_ref(&source))
             .await;
         if self.connecting.is_none() {
             self.connecting = Some(ConnectingStream {
-                stream: self.pubsub_log_connect(source.clone())?,
+                staged: self.pubsub_log_connect(source.clone())?,
                 source,
             });
         }
         let pending = self.connecting.as_mut().expect("connect was just stored");
-        let stream = (&mut pending.stream).await;
+        let staged = (&mut pending.staged).await;
         self.connecting = None;
-        stream
+        staged
     }
 
     fn pubsub_log_connect(
         &self,
         source: SubscriberStreamSource,
-    ) -> Result<
-        BoxFuture<'static, Result<BoxStream<'static, SubscriberEvent<N>>, SubscriberError>>,
-        SubscriberError,
-    > {
+    ) -> Result<ConnectFuture<N>, SubscriberError> {
         #[cfg(feature = "reactive-ws")]
         {
             let SubscriberStreamSource::PubSubLog { id, filter } = source.clone() else {
                 unreachable!("only pubsub log sources connect here");
             };
-            self.record_rpc(
-                SubscriberRpcCause::StreamSubscription,
-                SubscriberRpcMethod::EthSubscribe,
-            );
+            let known_block = self
+                .last_seen_log_blocks
+                .values()
+                .copied()
+                .chain(self.staged.iter().filter_map(|staged| staged.since))
+                .max();
+            let rpc_counters = Arc::clone(&self.rpc_counters);
             let root = self.provider.root().clone();
             let channel_size = self.log_channel_size();
             let gap_counters = Arc::clone(&self.gap_counters);
             #[cfg(feature = "ingress-timing")]
             let receipts = self.transport_receipts.clone();
             Ok(Box::pin(async move {
+                // Read before subscribing, so the stream covers everything after it
+                let since = match known_block {
+                    Some(block) => block,
+                    None => {
+                        rpc_counters.record(
+                            SubscriberRpcCause::StreamSubscription,
+                            SubscriberRpcMethod::EthBlockNumber,
+                        );
+                        root.get_block_number().await.map_err(provider_error)?
+                    }
+                };
+                rpc_counters.record(
+                    SubscriberRpcCause::StreamSubscription,
+                    SubscriberRpcMethod::EthSubscribe,
+                );
                 let subscription = root
                     .subscribe_logs(&filter)
                     .channel_size(channel_size)
@@ -17283,7 +17455,7 @@ where
                 let guard = UnsubscribeOnDrop::new(root, &subscription);
                 let stream = gap_observing_stream(
                     subscription,
-                    source,
+                    source.clone(),
                     gap_counters,
                     #[cfg(feature = "ingress-timing")]
                     receipts,
@@ -17294,7 +17466,12 @@ where
                         timing,
                     },
                 );
-                Ok(guard.hold(stream))
+                Ok(StagedStream {
+                    source,
+                    stream: guard.hold(stream),
+                    backfill: None,
+                    since: Some(since),
+                })
             }))
         }
 
@@ -17663,6 +17840,7 @@ where
                         self.invalidate_flashblock_generation();
                         return Ok(Some(SubscriberEvent::FlashblockInvalidated));
                     }
+                    self.owe_backfill(&source);
                     self.sources_dirty = true;
                     self.bump_stream_revision();
                     if let Some(backfill_event) = self.reconnect_source_stream(source).await? {
@@ -19153,7 +19331,11 @@ where
                     );
                 }
             }
-            SubscriberEvent::BackfilledLogs { source_id, logs } => {
+            SubscriberEvent::BackfilledLogs {
+                source_id,
+                logs,
+                through,
+            } => {
                 self.enqueue_backfilled_logs_with_excluded_owners(
                     logs,
                     Some(source_id),
@@ -19161,6 +19343,9 @@ where
                     None,
                     excluded,
                 );
+                // The window covers its source up to `through`, even if it was empty
+                self.last_seen_log_blocks.insert(source_id, through);
+                self.settle_backfill(Some(source_id));
             }
             SubscriberEvent::Logs(logs) => {
                 for log in logs {
@@ -19177,6 +19362,7 @@ where
                 #[cfg(feature = "ingress-timing")]
                 timing,
             } => {
+                self.lower_anchors(header.number());
                 if needs_header_block_stream(&self.interests) {
                     let record = block_header_input_record::<N>(header);
                     self.note_attestable_canonical_block(&record);
@@ -19369,7 +19555,8 @@ where
         if !self.is_live(&source) {
             self.stage_source(source.clone()).await?;
         }
-        let event = match self.backfill_from(&source) {
+        let id = source.log_id();
+        let event = match id.and_then(|id| self.covered(id)) {
             Some(from_block) => {
                 self.backfill_source_window(
                     &source,
@@ -19381,7 +19568,7 @@ where
             None => None,
         };
 
-        // Switch over; the caller enqueues the window
+        // Switch over; the caller enqueues the window, which settles the debt
         if let Some(index) = self
             .staged
             .iter()
@@ -19389,7 +19576,11 @@ where
         {
             let mut staged = self.staged.remove(index);
             staged.backfill = None;
-            self.activate(staged);
+            let anchor = id.and_then(|id| self.covered(id)).or(staged.since);
+            self.activate(staged, anchor);
+        }
+        if event.is_none() {
+            self.settle_backfill(id);
         }
         Ok(event)
     }
@@ -19486,6 +19677,7 @@ where
         Ok(Some(SubscriberEvent::BackfilledLogs {
             source_id: *id,
             logs,
+            through: latest,
         }))
     }
 
@@ -24382,6 +24574,7 @@ mod subscriber_helper_tests {
         subscriber.enqueue_event(SubscriberEvent::BackfilledLogs {
             source_id: 0,
             logs: vec![log],
+            through: 7,
         });
 
         assert_eq!(subscriber.pending_records.len(), 1);
@@ -24415,6 +24608,7 @@ mod subscriber_helper_tests {
         subscriber.enqueue_event(SubscriberEvent::BackfilledLogs {
             source_id: 0,
             logs: vec![rpc_log(false)],
+            through: 7,
         });
 
         assert_eq!(subscriber.pending_records.len(), 1);
@@ -24800,6 +24994,7 @@ mod subscriber_helper_tests {
             source,
             stream: stream::pending::<SubscriberEvent<Ethereum>>().boxed(),
             backfill: None,
+            since: None,
         });
 
         asserter.push_success(&7u64);
@@ -24816,6 +25011,92 @@ mod subscriber_helper_tests {
             AlloySubscriberState::Active(streams) if streams.len() == 1
         ));
         assert!(asserter.read_q().is_empty());
+    }
+
+    #[test]
+    fn filters_overlap_when_one_log_can_match_both() {
+        let filter = |addresses: &[u8], topic: Option<u8>| {
+            let filter = Filter::new().address(
+                addresses
+                    .iter()
+                    .map(|byte| Address::repeat_byte(*byte))
+                    .collect::<Vec<_>>(),
+            );
+            match topic {
+                Some(topic) => filter.event_signature(B256::repeat_byte(topic)),
+                None => filter,
+            }
+        };
+
+        assert!(filters_overlap(
+            &filter(&[1], Some(9)),
+            &filter(&[1, 2], Some(9))
+        ));
+        assert!(filters_overlap(&filter(&[1], Some(9)), &filter(&[1], None)));
+        assert!(filters_overlap(&Filter::new(), &filter(&[1], Some(9))));
+        assert!(!filters_overlap(
+            &filter(&[1], Some(9)),
+            &filter(&[2], Some(9))
+        ));
+        assert!(!filters_overlap(
+            &filter(&[1], Some(8)),
+            &filter(&[1], Some(9))
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "reactive-ws")]
+    fn heads_lower_anchors_and_never_raise_them() {
+        let provider = ProviderBuilder::new().connect_mocked_client(Asserter::new());
+        let mut subscriber = AlloySubscriber::<_, Ethereum>::new(
+            provider,
+            SubscriberMode::PubSub,
+            SubscriberConfig::default(),
+        );
+        subscriber.last_seen_log_blocks.insert(0, 10);
+        subscriber.last_seen_log_blocks.insert(1, 20);
+
+        subscriber.lower_anchors(15);
+        subscriber.lower_anchors(30);
+
+        assert_eq!(subscriber.covered(0), Some(10));
+        assert_eq!(subscriber.covered(1), Some(15));
+    }
+
+    #[test]
+    #[cfg(feature = "reactive-ws")]
+    fn new_source_catches_up_from_itself_and_what_it_replaces() {
+        let provider = ProviderBuilder::new().connect_mocked_client(Asserter::new());
+        let mut subscriber = AlloySubscriber::<_, Ethereum>::new(
+            provider,
+            SubscriberMode::PubSub,
+            SubscriberConfig::default(),
+        );
+        let source = |id, addresses: &[u8]| SubscriberStreamSource::PubSubLog {
+            id,
+            filter: Filter::new().address(
+                addresses
+                    .iter()
+                    .map(|byte| Address::repeat_byte(*byte))
+                    .collect::<Vec<_>>(),
+            ),
+        };
+        let mut streams = SubscriberStreams::new();
+        for (id, address, anchor) in [(0, 1, 999), (1, 2, 10)] {
+            streams.push(source(id, &[address]), stream::pending().boxed());
+            subscriber.last_seen_log_blocks.insert(id, anchor);
+        }
+        subscriber.state = AlloySubscriberState::Active(streams);
+        let grown = source(2, &[1, 3]);
+        let unrelated = source(3, &[4]);
+        let desired = [source(1, &[2]), grown.clone(), unrelated.clone()];
+
+        assert_eq!(subscriber.backfill_from(&grown, &desired), Some(999));
+        assert_eq!(subscriber.backfill_from(&unrelated, &desired), None);
+        assert_eq!(
+            subscriber.backfill_from(&source(1, &[2]), &desired),
+            Some(10)
+        );
     }
 
     // A log interest matching `rpc_log` (address 0x42, topic0 0x01).
@@ -26403,7 +26684,7 @@ mod stream_gap_tests {
         assert!(
             matches!(
                 event,
-                Some(SubscriberEvent::BackfilledLogs { source_id: 0, ref logs }) if logs.len() == 1
+                Some(SubscriberEvent::BackfilledLogs { source_id: 0, ref logs, through: 104 }) if logs.len() == 1
             ),
             "the missed window is delivered as backfill"
         );
